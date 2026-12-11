@@ -6,9 +6,10 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -30,6 +31,23 @@ from .widgets import QrView
 
 EC_LEVEL = "L"          # 屏幕像素是精确的，不必为摄像头模糊预留纠错
 DEFAULT_INTERVAL = 0.35  # 秒；不用等相机对焦
+DEFAULT_GAP = 12         # 码与码之间的留白（像素）
+
+# 极速模式：把影响速度的几项一次性拉到最激进
+FAST_INTERVAL = 0.3      # 帧间隔：渲染 30 个码约 176ms，再短就卡
+FAST_GAP = 4             # 最小留白
+FAST_MAX_CODES = 30      # 一屏最多排几个码（再多样解码就来不及）
+
+# 手动排列的预设
+LAYOUT_PRESETS = {
+    "1×1": (1, 1),
+    "2×1": (2, 1),
+    "2×2": (2, 2),
+    "3×2": (3, 2),
+    "3×3": (3, 3),
+    "4×3": (4, 3),
+    "4×4": (4, 4),
+}
 
 SAMPLE = (
     "OTX 光传输：把内容变成一串二维码，另一台设备截图识别即可还原。\n"
@@ -80,6 +98,8 @@ class SenderWindow(QWidget):
         self._timer.timeout.connect(self._advance)
 
         self.setAcceptDrops(True)
+        QShortcut(QKeySequence("F11"), self, activated=self._toggle_full)
+
         self._build_ui()
         self._center()
 
@@ -161,6 +181,49 @@ class SenderWindow(QWidget):
         self.spin_interval.setFixedWidth(96)
         self.spin_interval.valueChanged.connect(self._on_interval_changed)
         options.addWidget(self.spin_interval)
+
+        options.addSpacing(6)
+        options.addWidget(self._muted("排列"))
+        self.combo_layout = QComboBox()
+        self.combo_layout.addItems(["自动", "1×1", "2×1", "2×2", "3×2", "3×3", "4×3", "4×4"])
+        self.combo_layout.setFixedWidth(72)
+        self.combo_layout.currentTextChanged.connect(self._relayout_now)
+        options.addWidget(self.combo_layout)
+
+        options.addSpacing(6)
+        options.addWidget(self._muted("模块"))
+        self.combo_box = QComboBox()
+        self.combo_box.addItems(["自动", "1 px", "2 px", "3 px", "4 px", "6 px"])
+        self.combo_box.setFixedWidth(72)
+        self.combo_box.currentTextChanged.connect(self._relayout_now)
+        options.addWidget(self.combo_box)
+
+        options.addSpacing(6)
+        options.addWidget(self._muted("间距"))
+        self.spin_gap = QSpinBox()
+        self.spin_gap.setRange(0, 48)
+        self.spin_gap.setValue(DEFAULT_GAP)
+        self.spin_gap.setSuffix(" px")
+        self.spin_gap.setFixedWidth(78)
+        self.spin_gap.valueChanged.connect(self._relayout_now)
+        options.addWidget(self.spin_gap)
+
+        options.addSpacing(6)
+        self.chk_fast = QCheckBox("极速模式")
+        self.chk_fast.setToolTip(
+            "全屏 + 1 像素/模块 + 最小间距 + 0.3 秒节拍，单屏最多 30 个码，约 200 KB/s。\n"
+            "要求显示缩放 100%（125% 会把模块糊掉），接收端也要跟得上。"
+        )
+        self.chk_fast.toggled.connect(self._toggle_fast)
+        options.addWidget(self.chk_fast)
+
+        options.addSpacing(6)
+        self.btn_full = QPushButton("全屏")
+        self.btn_full.setObjectName("Ghost")
+        self.btn_full.setCheckable(True)
+        self.btn_full.setFixedWidth(72)
+        self.btn_full.toggled.connect(self._toggle_fullscreen)
+        options.addWidget(self.btn_full)
 
         options.addSpacing(6)
         self.chk_on_top = QCheckBox("窗口置顶")
@@ -306,7 +369,7 @@ class SenderWindow(QWidget):
     # ---------------- 生成与播放 ----------------
 
     CACHE_SIZE = 3           # 整屏画布较大，缓存几屏就够
-    MAX_CODES = 16           # 一屏塞太多码，解码反而变慢
+    MAX_CODES = 24           # 一屏塞太多码，解码会变慢，24 个约 45ms
 
     def _clear_cache(self) -> None:
         self._images.clear()
@@ -331,42 +394,81 @@ class SenderWindow(QWidget):
         self.lbl_status.setStyleSheet("")
         self.lbl_status.setText("等待输入" if not has_input else "点击「开始播放」生成二维码")
 
-    def _layout(self) -> None:
-        """按画布大小决定每屏排几行几列、每个模块占几像素。
+    def _manual_box(self) -> int | None:
+        """「模块」下拉框选的是自动还是固定像素。"""
+        text = self.combo_box.currentText() if hasattr(self, "combo_box") else "自动"
+        if not text or text == "自动":
+            return None
+        try:
+            return max(1, int(text.split()[0]))
+        except ValueError:
+            return None
 
-        屏幕对屏幕是像素级信道，2 像素/模块就够读。帧数不多时少排几个码，
-        把每个码放大——重复填满一屏纯属浪费。
+    @staticmethod
+    def _fit(area_w: int, area_h: int, raw: int, box: int, gap: int) -> tuple[int, int]:
+        cell = raw * box
+        return (
+            max(0, (area_w - gap) // (cell + gap)),
+            max(0, (area_h - gap) // (cell + gap)),
+        )
+
+    def _layout(self) -> None:
+        """决定每屏排几行几列、每个模块占几像素。
+
+        自动模式下：先用 2 像素/模块（屏幕是像素级信道，2 像素足够清楚），
+        按空间排满，再把剩余空间还给模块，让二维码尽量大。
         """
         area_w = max(160, self.view.width() - 24)
         area_h = max(160, self.view.height() - 24)
         raw = self._raw_side or 165
-        gap = 12
-        need = min(max(1, len(self._frames)), self.MAX_CODES)
+        gap = self.spin_gap.value() if hasattr(self, "spin_gap") else DEFAULT_GAP
+        cap = FAST_MAX_CODES if self.chk_fast.isChecked() else self.MAX_CODES
+        need = min(max(1, len(self._frames)), cap)
+        preset = self.combo_layout.currentText() if hasattr(self, "combo_layout") else "自动"
+        box_choice = self._manual_box()
 
-        def fit(box: int) -> tuple[int, int]:
-            cell = raw * box
-            cols = max(0, (area_w - gap) // (cell + gap))
-            rows = max(0, (area_h - gap) // (cell + gap))
-            return cols, rows
+        if preset != "自动" and preset in LAYOUT_PRESETS:
+            # 手动排列：行列固定，模块尽量大但不溢出
+            cols, rows = LAYOUT_PRESETS[preset]
+            cols = max(1, min(cols, need))
+            cell_w = max(40, (area_w - (cols + 1) * gap) // cols)
+            cell_h = max(40, (area_h - (rows + 1) * gap) // rows)
+            cell = min(cell_w, cell_h)
+            box = box_choice or max(1, cell // raw)
+        else:
+            if box_choice is None:
+                # 先挑"能塞下最多码"的模块尺寸；码数相同就选更大的模块（更清晰）
+                best = None
+                for candidate in (1, 2, 3, 4, 6, 8):
+                    c, r = self._fit(area_w, area_h, raw, candidate, gap)
+                    if c * r == 0:
+                        continue
+                    score = (min(c * r, need), candidate)
+                    if best is None or score > best[0]:
+                        best = (score, c, r, candidate)
+                if best is None:
+                    cols = rows = 1
+                    box = 1
+                else:
+                    _, cols, rows, box = best
 
-        chosen = None
-        # 模块从 2px 往上试：越小格子越多，取第一个"够用但不浪费"的
-        for box in range(2, 14):
-            cols, rows = fit(box)
-            if cols >= 1 and rows >= 1 and cols * rows <= need:
-                chosen = (cols, rows, box)
-                break
-        if chosen is None:
-            for box in (2, 1):  # 都放不下就退到最密
-                cols, rows = fit(box)
-                if cols >= 1 and rows >= 1:
-                    chosen = (cols, rows, box)
-                    break
-        if chosen is None:  # 窗口极小，按整格缩放
-            chosen = (1, 1, max(1, min(area_w, area_h) // max(1, raw)))
+                # 格子比需要的多就按需要收缩，别用重复的码填满屏
+                rows = min(rows, max(1, -(-need // max(1, cols))))
+                cols = min(cols, max(1, -(-need // max(1, rows))))
+                # 收缩后空出来的空间还给模块
+                fit_w = max(1, (area_w - (cols + 1) * gap) // (cols * raw))
+                fit_h = max(1, (area_h - (rows + 1) * gap) // (rows * raw))
+                box = max(box, min(fit_w, fit_h))
+            else:
+                box = box_choice
+                cols, rows = self._fit(area_w, area_h, raw, box, gap)
+                cols, rows = max(1, cols), max(1, rows)
+                while cols * rows > need and rows > 1:
+                    rows -= 1
+                while cols * rows > need and cols > 1:
+                    cols -= 1
 
-        cols, rows, box = chosen
-        while cols * rows > self.MAX_CODES:
+        while cols * rows > cap:
             if cols >= rows:
                 cols -= 1
             else:
@@ -374,7 +476,7 @@ class SenderWindow(QWidget):
 
         self._cols = max(1, cols)
         self._rows = max(1, rows)
-        self._box = box
+        self._box = max(1, box)
         self._per_screen = self._cols * self._rows
         self._groups = (
             (len(self._frames) + self._per_screen - 1) // self._per_screen
@@ -383,6 +485,15 @@ class SenderWindow(QWidget):
         )
         if self._index >= self._groups:
             self._index = 0
+
+    def _relayout_now(self) -> None:
+        """改了排列/模块/间距，就地重排，不用重新分帧。"""
+        if not self._frames:
+            return
+        self._layout()
+        self._clear_cache()
+        self.view.set_image(self._canvas_at(self._index))
+        self._update_status()
 
     def _canvas_at(self, group: int):
         """取第 group 屏：把这一屏要显示的若干个码拼成一张画布。"""
@@ -449,6 +560,8 @@ class SenderWindow(QWidget):
         if not self._frames:
             return
         parts = [f"第 {self._index + 1}/{self._groups} 屏"]
+        if self.chk_fast.isChecked():
+            parts.append("极速")
         if self._per_screen > 1:
             parts.append(f"每屏 {self._cols}×{self._rows}（{self._per_screen} 码）")
         else:
@@ -510,6 +623,48 @@ class SenderWindow(QWidget):
     def _on_interval_changed(self) -> None:
         if self._timer.isActive():
             self._timer.start(int(self.spin_interval.value() * 1000))
+
+    def _toggle_fast(self, enabled: bool) -> None:
+        """极速模式：一键接管几个影响速度的设置，关掉后原样恢复。"""
+        controls = (self.combo_layout, self.combo_box, self.spin_gap, self.spin_interval)
+
+        if enabled:
+            self._saved_settings = (
+                self.combo_layout.currentText(),
+                self.combo_box.currentText(),
+                self.spin_gap.value(),
+                self.spin_interval.value(),
+            )
+            self.combo_layout.setCurrentText("自动")
+            self.combo_box.setCurrentText("1 px")
+            self.spin_gap.setValue(FAST_GAP)
+            self.spin_interval.setValue(FAST_INTERVAL)
+            if not self.isFullScreen():
+                self.btn_full.setChecked(True)
+        else:
+            saved = getattr(self, "_saved_settings", None)
+            if saved:
+                self.combo_layout.setCurrentText(saved[0])
+                self.combo_box.setCurrentText(saved[1])
+                self.spin_gap.setValue(saved[2])
+                self.spin_interval.setValue(saved[3])
+            if self.isFullScreen():
+                self.btn_full.setChecked(False)
+
+        for widget in controls:
+            widget.setEnabled(not enabled)
+        self._relayout_now()
+
+    def _toggle_full(self) -> None:
+        self.btn_full.setChecked(not self.btn_full.isChecked())
+
+    def _toggle_fullscreen(self, enabled: bool) -> None:
+        """全屏能多排不少码——窗口越大一屏塞得越多。"""
+        if enabled:
+            self.showFullScreen()
+        else:
+            self.showNormal()
+        self.btn_full.setText("退出全屏" if enabled else "全屏")
 
     def _apply_on_top(self, enabled: bool) -> None:
         flags = self.windowFlags()

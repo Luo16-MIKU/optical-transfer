@@ -59,12 +59,23 @@ class QrView(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._placeholder)
             return
 
-        side = max(24, min(self.width(), self.height()) - 28)
+        # 必须按画布本身的宽高比缩放：一屏多个码时画布是宽的，
+        # 硬塞进正方形会被横向压扁，二维码就变形了。
+        available_w = max(24, self.width() - 28)
+        available_h = max(24, self.height() - 28)
+        canvas = self._image
+        if canvas.width() <= available_w and canvas.height() <= available_h:
+            # 放得下就按原样 1:1 画，绝不缩放——缩放会让模块宽度忽大忽小
+            width, height = canvas.width(), canvas.height()
+        else:
+            scale = min(available_w / canvas.width(), available_h / canvas.height())
+            width = max(1, int(canvas.width() * scale))
+            height = max(1, int(canvas.height() * scale))
         target = QRect(
-            (self.width() - side) // 2,
-            (self.height() - side) // 2,
-            side,
-            side,
+            (self.width() - width) // 2,
+            (self.height() - height) // 2,
+            width,
+            height,
         )
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.drawImage(target, self._image)
