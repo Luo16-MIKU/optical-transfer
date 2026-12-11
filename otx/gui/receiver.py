@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QRect, QSize, QTimer
 from PySide6.QtGui import QGuiApplication, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QDialog,
@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
 
 from ..decoder import QrScanner, engine_name
 from ..protocol import Transfer
-from . import win32
 from .capture import Region, ScreenGrabber, virtual_bounds
 from .window_lock import WindowTracker, check_target, supported, title_of
 from .window_picker import WindowPickerDialog
@@ -362,8 +361,7 @@ class ReceiverWindow(QWidget):
         self.lbl_lock.setText(f"已锁定：{self._lock_title}")
         self.lbl_lock.setVisible(True)
         self.lbl_warn.setVisible(False)
-        # 锁定期间压在最上层，别被别的窗口盖住
-        self._set_topmost(True)
+        # 不做置顶：接收端截的是屏幕，自己是否在最上层不影响识别
 
         rect = tracker.rect
         if not rect.isValid():
@@ -392,6 +390,7 @@ class ReceiverWindow(QWidget):
     def _on_window_region(self, rect: QRect) -> None:
         self._selector = None
         self.show()
+        self.raise_()
         if self._tracker is None:
             return
         client = self._tracker.rect
@@ -401,6 +400,7 @@ class ReceiverWindow(QWidget):
     def _on_whole_window(self) -> None:
         self._selector = None
         self.show()
+        self.raise_()
         if self._tracker is None:
             return
         client = self._tracker.rect
@@ -418,17 +418,9 @@ class ReceiverWindow(QWidget):
         self._lock_offset = QRect()
         self.btn_lock.setText("锁定窗口")
         self.lbl_lock.setVisible(False)
-        self._set_topmost(False)
         if not silent:
             self.lbl_warn.setText("已解除锁定，当前区域保持不变。")
             self.lbl_warn.setVisible(True)
-
-    def _set_topmost(self, on: bool) -> None:
-        """锁定期间压在别的窗口上面。优先走 Win32，setWindowFlag 会重建窗口。"""
-        if win32.set_topmost(int(self.winId()), on):
-            return
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
-        self.show()
 
     def _region_in_target(self, client: QRect) -> QRect:
         """把"窗口内的相对区域"换算成当前屏幕上的绝对区域。"""
