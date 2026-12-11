@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from ..decoder import QrScanner, engine_name
 from ..protocol import Transfer
+from . import win32
 from .capture import Region, ScreenGrabber, virtual_bounds
 from .window_lock import WindowTracker, check_target, supported, title_of
 from .window_picker import WindowPickerDialog
@@ -423,11 +424,11 @@ class ReceiverWindow(QWidget):
             self.lbl_warn.setVisible(True)
 
     def _set_topmost(self, on: bool) -> None:
-        current = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
-        if current == on:
+        """锁定期间压在别的窗口上面。优先走 Win32，setWindowFlag 会重建窗口。"""
+        if win32.set_topmost(int(self.winId()), on):
             return
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
-        self.show()  # 改窗口标志会重建句柄，得重新显示
+        self.show()
 
     def _region_in_target(self, client: QRect) -> QRect:
         """把"窗口内的相对区域"换算成当前屏幕上的绝对区域。"""

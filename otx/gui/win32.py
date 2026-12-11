@@ -59,9 +59,26 @@ if IS_WINDOWS:
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
 
+    _user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+
     GA_ROOT = 2
     GWL_EXSTYLE = -20
     WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_TOPMOST = 0x00000008
+    HWND_TOPMOST = -1
+    HWND_NOTOPMOST = -2
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
     _user32.GetWindowThreadProcessId.argtypes = [
@@ -89,6 +106,8 @@ __all__ = [
     "IS_WINDOWS",
     "find_window",
     "list_windows",
+    "set_topmost",
+    "is_topmost",
     "process_name",
     "root_window",
     "window_at",
@@ -154,6 +173,30 @@ def process_id(hwnd: int) -> int:
     pid = wintypes.DWORD()
     _user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
     return int(pid.value)
+
+
+def is_topmost(hwnd: int) -> bool:
+    if not IS_WINDOWS or not hwnd:
+        return False
+    return bool(_user32.GetWindowLongW(int(hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST)
+
+
+def set_topmost(hwnd: int, on: bool) -> bool:
+    """直接改窗口的置顶属性，不重建窗口——setWindowFlags 会把窗口藏起来。"""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    target = ctypes.c_void_p(HWND_TOPMOST if on else HWND_NOTOPMOST)
+    return bool(
+        _user32.SetWindowPos(
+            wintypes.HWND(int(hwnd)),
+            target,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    )
 
 
 def process_name(pid: int) -> str:

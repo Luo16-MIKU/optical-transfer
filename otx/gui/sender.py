@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from ..encoder import code_bitmap
 from ..protocol import MAX_CHUNK, split_payload
+from . import win32
 from .codes import code_image, compose
 from .theme import QSS, SUCCESS
 from .widgets import QrView
@@ -101,6 +102,7 @@ class SenderWindow(QWidget):
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_full)
 
         self._build_ui()
+        self._apply_on_top(self.chk_on_top.isChecked())
         self._center()
 
     # ---------------- 界面 ----------------
@@ -667,14 +669,12 @@ class SenderWindow(QWidget):
         self.btn_full.setText("退出全屏" if enabled else "全屏")
 
     def _apply_on_top(self, enabled: bool) -> None:
-        flags = self.windowFlags()
-        if enabled:
-            flags |= Qt.WindowType.WindowStaysOnTopHint
-        else:
-            flags &= ~Qt.WindowType.WindowStaysOnTopHint
-        self.setWindowFlags(flags)
-        if self.isVisible():
-            self.show()
+        """改置顶。优先走 Win32：setWindowFlags 会重建窗口，窗口会被藏起来甚至丢位置。"""
+        if win32.set_topmost(int(self.winId()), enabled):
+            return
+        # 非 Windows 退回 Qt 的做法，注意 setWindowFlag 之后窗口是隐藏的，必须重新 show
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        self.show()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._stop()

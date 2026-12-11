@@ -143,7 +143,7 @@ def main() -> int:
         sender.kill()
     pump(app, 1.5)
     unlocked = receiver._tracker is None
-    restored = not bool(receiver.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+    restored = not win32.is_topmost(int(receiver.winId()))
     print(f"关闭目标：已解锁 {unlocked}｜取消置顶 {restored}｜提示「{receiver.lbl_warn.text()}」")
     ok = ok and unlocked and restored
 
