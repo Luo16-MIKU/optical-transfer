@@ -210,8 +210,19 @@ class SenderWindow(QWidget):
         self.spin_gap.setValue(DEFAULT_GAP)
         self.spin_gap.setSuffix(" px")
         self.spin_gap.setFixedWidth(78)
+        self.spin_gap.setToolTip("码与码之间的留白。勾选「铺满」时由程序自动分配，这一项不可改。")
         self.spin_gap.valueChanged.connect(self._relayout_now)
         options.addWidget(self.spin_gap)
+
+        self.chk_fill = QCheckBox("铺满")
+        self.chk_fill.setChecked(True)
+        self.chk_fill.setToolTip(
+            "勾选时自动分配间距、把画布铺满窗口（此时「间距」不生效）。\n"
+            "取消勾选后用下面的「间距」原样排布，画布居中，四周可能留白。"
+        )
+        self.chk_fill.toggled.connect(self._on_fill_toggled)
+        options.addWidget(self.chk_fill)
+        self.spin_gap.setEnabled(not self.chk_fill.isChecked())
 
         options.addSpacing(6)
         self.chk_fast = QCheckBox("极速模式")
@@ -430,7 +441,13 @@ class SenderWindow(QWidget):
         area_w = max(160, int((self.view.width() - 4) * dpr))
         area_h = max(160, int((self.view.height() - 4) * dpr))
         raw = self._raw_side or 165
-        gap = int((self.spin_gap.value() if hasattr(self, "spin_gap") else DEFAULT_GAP) * dpr)
+        manual_gap = int(
+            (self.spin_gap.value() if hasattr(self, "spin_gap") else DEFAULT_GAP) * dpr
+        )
+        filling = self.chk_fill.isChecked() if hasattr(self, "chk_fill") else False
+        # 铺满时排布按 0 间距算，码与码之间靠二维码自带的静区隔开；
+        # 不铺满才尊重用户填的间距
+        gap = 0 if filling else manual_gap
         self._gap_px = gap
         cap = FAST_MAX_CODES if self.chk_fast.isChecked() else self.MAX_CODES
         need = min(max(1, len(self._frames)), cap)
@@ -486,14 +503,18 @@ class SenderWindow(QWidget):
 
         cols, rows, box = max(1, cols), max(1, rows), max(1, box)
 
-        # 剩下的零头摊进间距，让画布正好铺满可用区域。
-        # 注意是摊间距而不是放大画布：非整数放大会让模块宽度忽大忽小，
+        # 铺满：把零头摊进间距，画布正好铺到窗口边缘。
+        # 注意是摊间距而不是放大画布——非整数放大会让模块宽度忽大忽小，
         # 实测放大 1.04 倍时 55 个码一个都认不出来。
+        # 不勾铺满就严格按用户设的间距排，画布居中，四周留白。
         cell = raw * box
-        spare_w = max(0, area_w - cols * cell)
-        spare_h = max(0, area_h - rows * cell)
-        self._gap_px = max(gap, min(spare_w // (cols + 1), 48))
-        self._gap_py = max(gap, min(spare_h // (rows + 1), 48))
+        if filling:
+            spare_w = max(0, area_w - cols * cell)
+            spare_h = max(0, area_h - rows * cell)
+            self._gap_px = min(spare_w // (cols + 1), 48)
+            self._gap_py = min(spare_h // (rows + 1), 48)
+        else:
+            self._gap_px = self._gap_py = manual_gap
 
         self._cols = cols
         self._rows = rows
@@ -506,6 +527,11 @@ class SenderWindow(QWidget):
         )
         if self._index >= self._groups:
             self._index = 0
+
+    def _on_fill_toggled(self, enabled: bool) -> None:
+        """铺满和手动间距互斥：勾上铺满就把间距框灰掉，别让人以为调了有用。"""
+        self.spin_gap.setEnabled(not enabled)
+        self._relayout_now()
 
     def _relayout_now(self) -> None:
         """改了排列/模块/间距，就地重排，不用重新分帧。"""
@@ -685,6 +711,7 @@ class SenderWindow(QWidget):
 
         for widget in controls:
             widget.setEnabled(not enabled)
+        self.spin_gap.setEnabled(not enabled and not self.chk_fill.isChecked())
 
         # 布局要等 Qt 重新排完再算，否则拿到的还是旧尺寸
         self.layout().activate()
