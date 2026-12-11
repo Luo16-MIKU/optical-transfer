@@ -111,6 +111,7 @@ class ReceiverWindow(QWidget):
     def __init__(self, out_path: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle("OTX 接收端 · 框选识别")
+        QShortcut(QKeySequence("F5"), self, activated=self._restart_scan)
         self.resize(720, 900)
         self.setMinimumSize(460, 420)
         self.setStyleSheet(QSS)
@@ -175,9 +176,14 @@ class ReceiverWindow(QWidget):
         self.btn_stop.setObjectName("Ghost")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop_scan)
+        self.btn_refresh = QPushButton("重新识别")
+        self.btn_refresh.setToolTip("清空已收内容，按当前区域重新扫（区域和锁定都保留）F5")
+        self.btn_refresh.setEnabled(False)
+        self.btn_refresh.clicked.connect(self._restart_scan)
         actions.addWidget(self.btn_pick)
         actions.addWidget(self.btn_lock)
         actions.addWidget(self.btn_coords)
+        actions.addWidget(self.btn_refresh)
         actions.addWidget(self.btn_stop)
         actions.addStretch(1)
         card_layout.addLayout(actions)
@@ -291,6 +297,29 @@ class ReceiverWindow(QWidget):
         self._selector = None
         self.show()
         self._apply_region(rect)
+
+    # ---------------- 重新识别 ----------------
+
+    def _restart_scan(self) -> None:
+        """清空已收内容、按当前区域重扫。锁定和框选位置原样保留。"""
+        if self.region is None:
+            self.lbl_warn.setText("还没有选区域，先用「框选二维码区域」或「锁定窗口」。")
+            self.lbl_warn.setVisible(True)
+            return
+
+        if self._tracker is not None:
+            rect = self._tracker.rect
+            if not rect.isValid():
+                self.lbl_warn.setText("目标窗口当前不可用（可能已最小化），恢复后再试。")
+                self.lbl_warn.setVisible(True)
+                return
+            rect = self._region_in_target(rect)
+        else:
+            rect = self.region.to_qrect()
+
+        self.lbl_warn.setVisible(False)
+        self._apply_region(rect, reset=True)
+        self.lbl_progress.setText("正在寻找二维码…")
 
     # ---------------- 锁定窗口 ----------------
 
@@ -460,6 +489,7 @@ class ReceiverWindow(QWidget):
 
         self.region = Region.from_qrect(clipped)
         self.lbl_region.setText(f"区域：{self.region} 像素")
+        self.btn_refresh.setEnabled(True)
 
         if reset:
             self.scanner.receiver.reset()
@@ -617,7 +647,9 @@ class ReceiverWindow(QWidget):
             f"完成 · {transfer.frames} 帧 · {_human(len(transfer.data))}"
         )
         self.lbl_progress.setStyleSheet(f"color: {SUCCESS};")
-        self.lbl_meta.setText(f"用时 {transfer.elapsed:.1f} 秒 · ID {transfer.tid}")
+        self.lbl_meta.setText(
+            f"用时 {transfer.elapsed:.1f} 秒 · ID {transfer.tid} · 按 F5 或「重新识别」继续收下一个"
+        )
 
         try:
             text = transfer.data.decode("utf-8")
