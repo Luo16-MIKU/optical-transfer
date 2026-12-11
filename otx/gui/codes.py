@@ -23,18 +23,26 @@ def code_image(text: str, ec: str = "L") -> QImage:
 
 
 def compose(
-    images, cols: int, rows: int, cell: int, gap: int = GAP, dpr: float = 1.0
+    images,
+    cols: int,
+    rows: int,
+    cell: int,
+    gap: int = GAP,
+    dpr: float = 1.0,
+    gap_y: int | None = None,
 ) -> QImage:
     """把若干二维码按 cols×rows 排到一张画布上，每个占 cell×cell 像素。
 
-    cell 和 gap 都是**物理像素**；dpr 只影响 Qt 绘制时的逻辑尺寸，
+    cell、gap 都是**物理像素**；dpr 只影响 Qt 绘制时的逻辑尺寸，
     这样每个模块正好落在整数个物理像素上，缩放屏也不会被插值糊掉。
+    gap_y 单独给纵向间距，用来把余量摊开、让画布正好铺满可用区域。
     """
     if not images:
         raise ValueError("没有可排版的二维码")
 
+    spacing_y = gap if gap_y is None else gap_y
     width = cols * cell + (cols + 1) * gap
-    height = rows * cell + (rows + 1) * gap
+    height = rows * cell + (rows + 1) * spacing_y
     canvas = QImage(width, height, QImage.Format.Format_Grayscale8)
     canvas.fill(BACKGROUND)
 
@@ -44,7 +52,7 @@ def compose(
     for index, image in enumerate(images[: cols * rows]):
         row, col = divmod(index, cols)
         x = gap + col * (cell + gap)
-        y = gap + row * (cell + gap)
+        y = spacing_y + row * (cell + spacing_y)
         painter.drawImage(QRect(x, y, cell, cell), image)
     painter.end()
     if dpr and abs(dpr - 1.0) > 0.01:

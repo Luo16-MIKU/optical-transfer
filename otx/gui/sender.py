@@ -90,6 +90,7 @@ class SenderWindow(QWidget):
         self._per_screen = 1
         self._groups = 0
         self._gap_px = 12
+        self._gap_py = 12
         self._index = 0
         self._tid = ""
         self._raw_size = 0
@@ -483,9 +484,20 @@ class SenderWindow(QWidget):
             else:
                 rows -= 1
 
-        self._cols = max(1, cols)
-        self._rows = max(1, rows)
-        self._box = max(1, box)
+        cols, rows, box = max(1, cols), max(1, rows), max(1, box)
+
+        # 剩下的零头摊进间距，让画布正好铺满可用区域。
+        # 注意是摊间距而不是放大画布：非整数放大会让模块宽度忽大忽小，
+        # 实测放大 1.04 倍时 55 个码一个都认不出来。
+        cell = raw * box
+        spare_w = max(0, area_w - cols * cell)
+        spare_h = max(0, area_h - rows * cell)
+        self._gap_px = max(gap, min(spare_w // (cols + 1), 48))
+        self._gap_py = max(gap, min(spare_h // (rows + 1), 48))
+
+        self._cols = cols
+        self._rows = rows
+        self._box = box
         self._per_screen = self._cols * self._rows
         self._groups = (
             (len(self._frames) + self._per_screen - 1) // self._per_screen
@@ -522,7 +534,8 @@ class SenderWindow(QWidget):
             self._cols,
             self._rows,
             cell,
-            gap=getattr(self, "_gap_px", 12),
+            gap=self._gap_px,
+            gap_y=self._gap_py,
             dpr=self.devicePixelRatioF() or 1.0,
         )
 
