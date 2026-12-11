@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QGuiApplication, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +28,7 @@ from ..encoder import code_bitmap
 from ..protocol import MAX_CHUNK, parse_ranges, split_payload
 from . import win32
 from .codes import code_image, compose
+from .render_pool import RenderPool
 from .theme import QSS, SUCCESS
 from .widgets import QrView
 
@@ -36,7 +37,7 @@ DEFAULT_INTERVAL = 0.35  # 秒；不用等相机对焦
 DEFAULT_GAP = 12         # 码与码之间的留白（像素）
 
 # 极速模式：把影响速度的几项一次性拉到最激进
-FAST_INTERVAL = 0.35     # 帧间隔：byte 模式一屏 40 个码渲染约 271ms
+FAST_INTERVAL = 0.18     # 帧间隔：多进程渲染一屏约 90ms，留出刷新余量
 FAST_GAP = 0             # 不留额外留白：二维码自带 4 模块静区，够了
 FAST_MAX_CODES = 55      # 一屏最多排几个码；55 个解码约 100ms，接收端跟得上
 
@@ -93,6 +94,7 @@ class SenderWindow(QWidget):
         self._gap_px = 12
         self._gap_py = 12
         self._play_groups: list[int] = []
+        self._pool = RenderPool()
         self._range_text = ""
         self._index = 0
         self._tid = ""
@@ -182,7 +184,7 @@ class SenderWindow(QWidget):
         options.addSpacing(6)
         options.addWidget(self._muted("停留"))
         self.spin_interval = QDoubleSpinBox()
-        self.spin_interval.setRange(0.2, 5.0)
+        self.spin_interval.setRange(0.15, 5.0)
         self.spin_interval.setSingleStep(0.1)
         self.spin_interval.setValue(DEFAULT_INTERVAL)
         self.spin_interval.setSuffix(" 秒")
@@ -558,6 +560,9 @@ class SenderWindow(QWidget):
         if not self._frames:
             return
         self._layout()
+        # 顺便预热渲染进程池：子进程启动要几百毫秒，别等第一屏才付这笔钱
+        if self._frames:
+            self._pool.render([self._frames[0]])
         self._clear_cache()
         self.view.set_image(self._canvas_at(self._index))
         self._update_status()
@@ -570,10 +575,16 @@ class SenderWindow(QWidget):
 
         total = len(self._frames)
         start = group * self._per_screen
-        tiles = [
-            code_image(self._frames[(start + offset) % total], EC_LEVEL)
-            for offset in range(self._per_screen)
-        ]
+        blobs = [self._frames[(start + offset) % total] for offset in range(self._per_screen)]
+        # 一屏几十个码，单进程编码是大头（每个约 7ms）。进程池起不来就退回串行。
+        rendered = self._pool.render(blobs)
+        if rendered:
+            tiles = [
+                QImage(data, side, side, side, QImage.Format.Format_Grayscale8).copy()
+                for data, side in rendered
+            ]
+        else:
+            tiles = [code_image(blob, EC_LEVEL) for blob in blobs]
         cell = (self._raw_side or tiles[0].width()) * self._box
         canvas = compose(
             tiles,
@@ -799,6 +810,7 @@ class SenderWindow(QWidget):
         self.show()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._pool.close()
         self._stop()
         super().closeEvent(event)
 

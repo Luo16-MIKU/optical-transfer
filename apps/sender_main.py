@@ -42,4 +42,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # 渲染用多进程；Windows 下（尤其打包后）必须让 PyInstaller 的引导器
+    # 能识别子进程，否则每开一个渲染进程就会再弹一个发送端窗口。
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     sys.exit(main())
