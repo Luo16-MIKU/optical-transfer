@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QInputDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..encoder import code_bitmap
-from ..protocol import MAX_CHUNK, split_payload
+from ..protocol import MAX_CHUNK, parse_ranges, split_payload
 from . import win32
 from .codes import code_image, compose
 from .theme import QSS, SUCCESS
@@ -35,7 +36,7 @@ DEFAULT_INTERVAL = 0.35  # 秒；不用等相机对焦
 DEFAULT_GAP = 12         # 码与码之间的留白（像素）
 
 # 极速模式：把影响速度的几项一次性拉到最激进
-FAST_INTERVAL = 0.4      # 帧间隔：渲染 55 个码约 320ms，留出余量
+FAST_INTERVAL = 0.35     # 帧间隔：byte 模式一屏 40 个码渲染约 271ms
 FAST_GAP = 0             # 不留额外留白：二维码自带 4 模块静区，够了
 FAST_MAX_CODES = 55      # 一屏最多排几个码；55 个解码约 100ms，接收端跟得上
 
@@ -91,6 +92,8 @@ class SenderWindow(QWidget):
         self._groups = 0
         self._gap_px = 12
         self._gap_py = 12
+        self._play_groups: list[int] = []
+        self._range_text = ""
         self._index = 0
         self._tid = ""
         self._raw_size = 0
@@ -268,10 +271,15 @@ class SenderWindow(QWidget):
         self.btn_play.setObjectName("Primary")
         self.btn_play.setEnabled(False)
         self.btn_play.clicked.connect(self._toggle_play)
+        self.btn_repair = QPushButton("补播")
+        self.btn_repair.setObjectName("Ghost")
+        self.btn_repair.setToolTip("只播放指定的帧区间，用来补齐漏掉的分片")
+        self.btn_repair.clicked.connect(self._ask_repair)
         self.btn_next = QPushButton("▶")
         self.btn_next.setFixedWidth(44)
         self.btn_next.setEnabled(False)
         self.btn_next.clicked.connect(lambda: self._step(1))
+        bottom.addWidget(self.btn_repair)
         bottom.addWidget(self.btn_prev)
         bottom.addWidget(self.btn_play)
         bottom.addWidget(self.btn_next)
@@ -525,7 +533,19 @@ class SenderWindow(QWidget):
             if self._frames
             else 0
         )
-        if self._index >= self._groups:
+        wanted = set()
+        if self._range_text:
+            try:
+                wanted = parse_ranges(self._range_text)
+            except ValueError:
+                wanted = set()
+        if wanted:
+            self._play_groups = sorted(
+                {i // self._per_screen for i in wanted if 0 <= i < len(self._frames)}
+            )
+        if not self._play_groups:
+            self._play_groups = list(range(self._groups))
+        if self._index >= len(self._play_groups):
             self._index = 0
 
     def _on_fill_toggled(self, enabled: bool) -> None:
@@ -606,15 +626,57 @@ class SenderWindow(QWidget):
         self._layout()
 
         self.view.set_image(self._canvas_at(0))
-        self.btn_prev.setEnabled(self._groups > 1)
-        self.btn_next.setEnabled(self._groups > 1)
+        self.btn_prev.setEnabled(len(self._play_groups) > 1)
+        self.btn_next.setEnabled(len(self._play_groups) > 1)
         self._update_status()
         return True
+
+    def _current_group(self) -> int:
+        if not self._play_groups:
+            return 0
+        return self._play_groups[self._index % len(self._play_groups)]
+
+    def _ask_repair(self) -> None:
+        """只播指定的帧区间，用来补齐接收端漏掉的片。"""
+        if not self._frames:
+            QMessageBox.information(self, "还没生成", "先点「开始播放」生成二维码。")
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "补播区间",
+            "只循环这些帧（例：12-18,204）。留空恢复完整播放：",
+            text=self._range_text,
+        )
+        if not ok:
+            return
+        try:
+            wanted = parse_ranges(text)
+        except ValueError:
+            QMessageBox.warning(self, "格式不对", "用逗号和连字符表示，例如：12-18,204")
+            return
+        self._range_text = text.strip()
+        if not wanted:
+            self._play_groups = list(range(self._groups))
+            self.btn_repair.setText("补播")
+        else:
+            valid = {i for i in wanted if 0 <= i < len(self._frames)}
+            groups = sorted({i // max(1, self._per_screen) for i in valid})
+            if not groups:
+                QMessageBox.warning(self, "帧号越界", f"总共只有 {len(self._frames)} 帧。")
+                return
+            self._play_groups = groups
+            self.btn_repair.setText(f"补播 {len(groups)} 屏")
+        self._index = 0
+        self.view.set_image(self._canvas_at(self._current_group()))
+        self._update_status()
 
     def _update_status(self) -> None:
         if not self._frames:
             return
-        parts = [f"第 {self._index + 1}/{self._groups} 屏"]
+        total_screens = len(self._play_groups) or self._groups
+        parts = [f"第 {self._index + 1}/{total_screens} 屏"]
+        if self._range_text:
+            parts.append("补播中")
         if self.chk_fast.isChecked():
             parts.append("极速")
         if self._per_screen > 1:
@@ -625,7 +687,7 @@ class SenderWindow(QWidget):
         shown = min(self._per_screen, max(0, len(self._frames) - start)) or 1
         average = self._packed_size / max(1, len(self._frames))
         parts.append(f"约 {_human(int(average * shown))}/屏")
-        seconds = self._groups * self.spin_interval.value()
+        seconds = total_screens * self.spin_interval.value()
         if seconds >= 90:
             parts.append(f"一轮约 {_duration(seconds)}")
         parts.append(f"ID {self._tid}")
@@ -651,10 +713,10 @@ class SenderWindow(QWidget):
             self._timer.stop()
 
     def _advance(self) -> None:
-        if self._groups <= 1:
+        if len(self._play_groups) <= 1:
             return
-        self._index = (self._index + 1) % self._groups
-        self.view.set_image(self._canvas_at(self._index))
+        self._index = (self._index + 1) % len(self._play_groups)
+        self.view.set_image(self._canvas_at(self._current_group()))
         self._update_status()
 
     def _step(self, delta: int) -> None:
@@ -662,8 +724,8 @@ class SenderWindow(QWidget):
             return
         self._stop()
         self.btn_play.setText("继续播放")
-        self._index = (self._index + delta) % self._groups
-        self.view.set_image(self._canvas_at(self._index))
+        self._index = (self._index + delta) % max(1, len(self._play_groups))
+        self.view.set_image(self._canvas_at(self._current_group()))
         self._update_status()
 
     def resizeEvent(self, event) -> None:  # noqa: N802

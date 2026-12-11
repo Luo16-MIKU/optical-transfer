@@ -55,7 +55,7 @@ def _check_decode() -> str:
     array = np.array(image.convert("RGB"))[:, :, ::-1]
 
     scanner = QrScanner()
-    found = scanner.read_texts(array)
+    found = scanner.read_frames(array)
     if not found or found[0] != texts[0]:
         raise RuntimeError("解码结果与原文不一致")
     return f"二维码解码 OK（引擎 {engine_name()}）"

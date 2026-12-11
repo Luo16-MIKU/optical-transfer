@@ -42,7 +42,8 @@ class QrScanner:
     # ---------- 单张图 ----------
 
     @staticmethod
-    def read_texts(image: np.ndarray) -> list[str]:
+    def read_frames(image: np.ndarray) -> list[bytes]:
+        """读出图里所有二维码的**原始字节**（byte 模式，不做文本解码）。"""
         gray = to_gray(image)
         try:
             results = zxingcpp.read_barcodes(
@@ -54,13 +55,18 @@ class QrScanner:
             )
         except Exception:  # noqa: BLE001
             return []
-        return [item.text for item in results if item.text]
+        blobs = []
+        for item in results:
+            raw = item.bytes
+            if raw:
+                blobs.append(bytes(raw))
+        return blobs
 
     # ---------- 帧喂入 ----------
 
-    def feed_texts(self, texts: Sequence[str]) -> Optional[Transfer]:
-        for text in texts:
-            transfer = self.receiver.feed(text)
+    def feed_frames(self, blobs: Sequence[bytes]) -> Optional[Transfer]:
+        for blob in blobs:
+            transfer = self.receiver.feed(blob)
             if transfer is not None:
                 return transfer
         return None
@@ -79,7 +85,7 @@ class QrScanner:
                 image = self._load(path)
             except (OSError, ValueError):
                 continue
-            transfer = self.feed_texts(self.read_texts(image))
+            transfer = self.feed_frames(self.read_frames(image))
             if transfer is not None:
                 return transfer
         return None
@@ -96,7 +102,7 @@ class QrScanner:
         with Image.open(str(path)) as handle:
             for frame in ImageSequence.Iterator(handle):
                 gray = np.array(frame.convert("L"))
-                transfer = self.feed_texts(self.read_texts(gray))
+                transfer = self.feed_frames(self.read_frames(gray))
                 if transfer is not None:
                     return transfer
         return None

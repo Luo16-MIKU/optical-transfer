@@ -5,21 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Sequence
 
-import qrcode
 import zxingcpp
-from qrcode.constants import (
-    ERROR_CORRECT_H,
-    ERROR_CORRECT_L,
-    ERROR_CORRECT_M,
-    ERROR_CORRECT_Q,
-)
+from PIL import Image
 
-EC_LEVELS = {
-    "L": ERROR_CORRECT_L,
-    "M": ERROR_CORRECT_M,
-    "Q": ERROR_CORRECT_Q,
-    "H": ERROR_CORRECT_H,
-}
+EC_LEVELS = {"L": 0, "M": 1, "Q": 2, "H": 3}
 
 # zxing-cpp 用 0~8 表示纠错强度，0 最接近 L
 EC_STRENGTH = {"L": 0, "M": 1, "Q": 2, "H": 3}
@@ -27,7 +16,7 @@ EC_STRENGTH = {"L": 0, "M": 1, "Q": 2, "H": 3}
 __all__ = [
     "EC_LEVELS",
     "code_bitmap",
-    "make_qr",
+    "code_matrix",
     "render_pil",
     "render_fit",
     "render_all",
@@ -36,25 +25,6 @@ __all__ = [
     "export_gif",
     "render_terminal",
 ]
-
-
-def make_qr(
-    text: str, *, ec: str = "M", box_size: int = 8, border: int = 4, version: int | None = None
-) -> qrcode.QRCode:
-    """生成二维码对象。
-
-    指定 version 可以跳过"从 1 试到 40"的搜索——同一批帧长度相同，
-    版本固定后渲染能快一个数量级。
-    """
-    level = EC_LEVELS.get(ec.upper())
-    if level is None:
-        raise ValueError(f"未知纠错等级 {ec!r}，可选 L / M / Q / H")
-    qr = qrcode.QRCode(
-        version=version, error_correction=level, box_size=box_size, border=border
-    )
-    qr.add_data(text)
-    qr.make(fit=version is None)
-    return qr
 
 
 def code_bitmap(text: str, *, ec: str = "L") -> tuple[bytes, int]:
@@ -70,36 +40,42 @@ def code_bitmap(text: str, *, ec: str = "L") -> tuple[bytes, int]:
     return memoryview(image).tobytes(), side
 
 
-def render_pil(text: str, *, ec: str = "M", box_size: int = 8, border: int = 4):
-    """渲染一张二维码，返回 PIL.Image（黑白、无抗锯齿）。"""
-    img = make_qr(text, ec=ec, box_size=box_size, border=border).make_image(
-        fill_color="black", back_color="white"
-    )
-    return img.get_image() if hasattr(img, "get_image") else img
+def code_matrix(data: bytes, *, ec: str = "L") -> list[list[bool]]:
+    """二维码点阵，True 表示黑模块（含静区）。"""
+    pixels, side = code_bitmap(data, ec=ec)
+    return [[pixels[y * side + x] < 128 for x in range(side)] for y in range(side)]
 
 
-def render_fit(
-    text: str, *, ec: str = "L", target: int = 720, border: int = 4, version: int | None = None
-):
-    """按目标像素渲染：让每个模块接近整数像素，大二维码也不会糊。
+def render_pil(data, *, ec: str = "L", box_size: int = 8):
+    """渲染成 PIL.Image，整数倍最近邻放大，模块边缘保持锐利。"""
+    pixels, side = code_bitmap(data, ec=ec)
+    image = Image.frombytes("L", (side, side), pixels)
+    if box_size > 1:
+        image = image.resize((side * box_size, side * box_size), Image.Resampling.NEAREST)
+    return image
 
-    先算模块数再定 box_size，保证一张图的边长正好接近 target，
-    避免先渲染成超大河再缩小——那样模块宽度会忽胖忽瘦，很难扫。
-    """
-    qr = make_qr(text, ec=ec, box_size=1, border=border, version=version)
-    modules = qr.modules_count + border * 2
-    qr.box_size = max(2, target // max(1, modules))
-    img = qr.make_image(fill_color="black", back_color="white")
-    return img.get_image() if hasattr(img, "get_image") else img
+
+def render_fit(data, *, ec: str = "L", target: int = 720, version: int | None = None):
+    """按目标边长渲染：选一个让成品接近 target 的整数倍。"""
+    pixels, side = code_bitmap(data, ec=ec)
+    box = max(1, target // side)
+    image = Image.frombytes("L", (side, side), pixels)
+    if box > 1:
+        image = image.resize((side * box, side * box), Image.Resampling.NEAREST)
+    return image
 
 
 def render_all(frame_texts: Sequence[str], **kw) -> list:
     return [render_pil(text, **kw) for text in frame_texts]
 
 
-def qr_version(frame_texts: Sequence[str], ec: str = "M") -> int:
-    """这批帧里最"胖"的那个二维码版本号（1~40）。"""
-    return max(make_qr(text, ec=ec).version for text in frame_texts)
+def qr_version(frame_texts, ec: str = "L") -> int:
+    """这批帧里最"胖"的那个二维码版本号（1~40）。
+
+    zxing 输出的边长 = 4×版本 + 17 + 两侧各 4 模块静区。
+    """
+    _, side = code_bitmap(frame_texts[0], ec=ec)
+    return (side - 25) // 4
 
 
 def export_pngs(
@@ -149,10 +125,7 @@ def render_terminal(text: str, *, ec: str = "M", compact: bool = True) -> str:
     compact=True 时每个字符代表 1 宽 × 2 高的模块。
     深色终端下这是"亮码深底"，多数扫码软件仍可识别；对识别率有要求请用图形窗口。
     """
-    qr = qrcode.QRCode(error_correction=EC_LEVELS[ec.upper()], border=2)
-    qr.add_data(text)
-    qr.make(fit=True)
-    matrix = qr.get_matrix()
+    matrix = code_matrix(text, ec=ec)
 
     if not compact:
         return "\n".join("".join("██" if cell else "  " for cell in row) for row in matrix)

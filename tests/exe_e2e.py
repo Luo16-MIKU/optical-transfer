@@ -53,7 +53,7 @@ def find_region() -> tuple[int, int, int, int] | None:
     for box in candidates:
         crop = shot.crop((box[0], box[1], box[0] + box[2], box[1] + box[3]))
         frame = __import__("numpy").array(crop)[:, :, ::-1]
-        if scanner.read_texts(frame):
+        if scanner.read_frames(frame):
             return box
     return None
 

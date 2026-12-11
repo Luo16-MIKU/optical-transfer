@@ -12,8 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from otx.decoder import QrScanner, engine_name  # noqa: E402
-from otx.encoder import export_pngs, render_pil  # noqa: E402
-from otx.protocol import Frame, FrameError, Receiver, split_payload  # noqa: E402
+from otx.encoder import export_pngs  # noqa: E402
+from otx.protocol import MAX_CHUNK, Frame, FrameError, Receiver, split_payload  # noqa: E402
 
 SAMPLE = (
     "库存周转报告\n"
@@ -23,13 +23,22 @@ SAMPLE = (
 
 
 class ProtocolTest(unittest.TestCase):
-    def test_header_is_ascii_alphanumeric(self):
-        """帧必须落在 QR 的 alphanumeric 字符集里，否则容量会变差。"""
-        allowed = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:")
+    def test_frames_are_binary(self):
+        """帧是原始字节（QR byte 模式），不再做 base32 编码。"""
         frames = split_payload(b"payload-bytes-123", chunk_size=64, compress=False)
         for frame in frames:
-            text = frame.encode()
-            self.assertTrue(set(text) <= allowed, f"出现非法字符: {set(text) - allowed}")
+            blob = frame.encode()
+            self.assertIsInstance(blob, bytes)
+            self.assertTrue(blob.startswith(b"OTX2"))
+            self.assertEqual(len(blob), 15 + len(frame.payload))
+
+    def test_byte_mode_holds_more_than_base32(self):
+        """同样一帧能装下的原始字节：byte 模式比 base32 多约一成。"""
+        raw = bytes(range(256)) * 20
+        frames = split_payload(raw, chunk_size=MAX_CHUNK, compress=False)
+        blob = frames[0].encode()
+        self.assertLessEqual(len(blob), 2953)  # v40-L 的 byte 容量上限
+        self.assertGreater(len(frames[0].payload), 1500)
 
     def test_roundtrip_ordered(self):
         data = SAMPLE.encode("utf-8") * 20
@@ -64,8 +73,8 @@ class ProtocolTest(unittest.TestCase):
 
     def test_crc_rejects_tampered_frame(self):
         frame = split_payload(b"hello world" * 10, chunk_size=64)[0]
-        text = frame.encode()
-        tampered = text[:-4] + ("AAAA" if text[-4:] != "AAAA" else "BBBB")
+        blob = frame.encode()
+        tampered = blob[:-1] + bytes([blob[-1] ^ 0xFF])
         with self.assertRaises(FrameError):
             Frame.parse(tampered)
         self.assertEqual(rx_bad_feed(tampered), 1)
@@ -145,9 +154,13 @@ class VisualRoundtripTest(unittest.TestCase):
         import numpy as np
         from PIL import Image, ImageFilter
 
+        from otx.encoder import code_bitmap
+
         frame = split_payload(SAMPLE.encode("utf-8") * 5, chunk_size=400)[0]
-        text = frame.encode()
-        image = render_pil(text, box_size=6, ec="M").convert("RGB")
+        blob = frame.encode()
+        pixels, side = code_bitmap(blob)
+        image = Image.frombytes("L", (side, side), pixels)
+        image = image.resize((side * 6, side * 6), Image.Resampling.NEAREST).convert("RGB")
 
         rotated = image.rotate(
             15, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255)
@@ -156,9 +169,9 @@ class VisualRoundtripTest(unittest.TestCase):
         noisy = np.array(blurred.convert("RGB")).astype(np.int16)
         noisy = np.clip(noisy + np.random.normal(0, 6, noisy.shape), 0, 255).astype(np.uint8)
 
-        texts = QrScanner().read_texts(np.ascontiguousarray(noisy[:, :, ::-1]))
-        self.assertTrue(texts, "退化后完全读不出来")
-        self.assertEqual(texts[0], text)
+        blobs = QrScanner().read_frames(np.ascontiguousarray(noisy[:, :, ::-1]))
+        self.assertTrue(blobs, "退化后完全读不出来")
+        self.assertIn(blob, blobs)
 
     def test_engine_is_zxing(self):
         self.assertEqual(engine_name(), "zxing-cpp")

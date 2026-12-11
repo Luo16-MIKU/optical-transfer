@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..decoder import QrScanner, engine_name
-from ..protocol import Transfer
+from ..protocol import Transfer, format_ranges
 from .capture import Region, ScreenGrabber, virtual_bounds
 from .window_lock import WindowTracker, check_target, supported, title_of
 from .window_picker import WindowPickerDialog
@@ -608,10 +608,10 @@ class ReceiverWindow(QWidget):
             return
 
         hit = False
-        texts = self.scanner.read_texts(frame)
-        if texts:
+        blobs = self.scanner.read_frames(frame)
+        if blobs:
             hit = True
-            transfer = self.scanner.feed_texts(texts)
+            transfer = self.scanner.feed_frames(blobs)
             if transfer is not None:
                 self.preview.set_frame(frame)
                 self._finish(transfer)
@@ -630,11 +630,19 @@ class ReceiverWindow(QWidget):
         self._timer.start(int(max(POLL_MS, elapsed * 0.8)))
 
     def _update_progress(self) -> None:
-        got, total = self.scanner.receiver.progress_of(self.scanner.receiver.last_tid)
+        receiver = self.scanner.receiver
+        got, total = receiver.progress_of(receiver.last_tid)
         if total:
             self.bar.setRange(0, total)
             self.bar.setValue(got)
-            self.lbl_progress.setText(f"已收 {got}/{total} 帧 · ID {self.scanner.receiver.last_tid}")
+            missing = receiver.missing_of(receiver.last_tid)
+            text = f"已收 {got}/{total} 帧 · ID {receiver.last_tid}"
+            if missing:
+                ranges = format_ranges(missing)
+                if len(ranges) > 60:
+                    ranges = ranges[:57] + "…"
+                text = f"已收 {got}/{total} 帧 · 缺 {ranges}"
+            self.lbl_progress.setText(text)
         else:
             self.bar.setRange(0, 1)
             self.bar.setValue(0)
