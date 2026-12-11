@@ -1,0 +1,44 @@
+"""把二维码位图拼成一张画布。
+
+刻意只用 Qt，不依赖 NumPy——发送端打包时把 NumPy 整个剔掉了（省 8.7MB）。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QRect
+from PySide6.QtGui import QImage, QPainter
+
+from ..encoder import code_bitmap
+
+__all__ = ["code_image", "compose", "GAP"]
+
+GAP = 12
+BACKGROUND = 255
+
+
+def code_image(text: str, ec: str = "L") -> QImage:
+    """一个二维码，1 像素/模块。"""
+    data, side = code_bitmap(text, ec=ec)
+    return QImage(data, side, side, side, QImage.Format.Format_Grayscale8).copy()
+
+
+def compose(images, cols: int, rows: int, cell: int, gap: int = GAP) -> QImage:
+    """把若干二维码按 cols×rows 排到一张画布上，每个占 cell×cell 像素。"""
+    if not images:
+        raise ValueError("没有可排版的二维码")
+
+    width = cols * cell + (cols + 1) * gap
+    height = rows * cell + (rows + 1) * gap
+    canvas = QImage(width, height, QImage.Format.Format_Grayscale8)
+    canvas.fill(BACKGROUND)
+
+    painter = QPainter(canvas)
+    # 关掉平滑，整数倍放大才不会把模块边缘糊掉
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+    for index, image in enumerate(images[: cols * rows]):
+        row, col = divmod(index, cols)
+        x = gap + col * (cell + gap)
+        y = gap + row * (cell + gap)
+        painter.drawImage(QRect(x, y, cell, cell), image)
+    painter.end()
+    return canvas

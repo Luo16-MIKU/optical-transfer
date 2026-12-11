@@ -22,10 +22,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..encoder import make_qr, render_fit
+from ..encoder import code_bitmap
 from ..protocol import MAX_CHUNK, split_payload
+from .codes import code_image, compose
 from .theme import QSS, SUCCESS
-from .widgets import QrView, pil_to_qimage
+from .widgets import QrView
 
 EC_LEVEL = "L"          # 屏幕像素是精确的，不必为摄像头模糊预留纠错
 DEFAULT_INTERVAL = 0.35  # 秒；不用等相机对焦
@@ -63,7 +64,12 @@ class SenderWindow(QWidget):
         self._images: dict[int, object] = {}
         self._cache: list[int] = []
         self._packed_size = 0
-        self._qr_version: int | None = None
+        self._raw_side = 0
+        self._cols = 1
+        self._rows = 1
+        self._box = 2
+        self._per_screen = 1
+        self._groups = 0
         self._index = 0
         self._tid = ""
         self._raw_size = 0
@@ -299,14 +305,23 @@ class SenderWindow(QWidget):
 
     # ---------------- 生成与播放 ----------------
 
+    CACHE_SIZE = 3           # 整屏画布较大，缓存几屏就够
+    MAX_CODES = 16           # 一屏塞太多码，解码反而变慢
+
+    def _clear_cache(self) -> None:
+        self._images.clear()
+        self._cache.clear()
+
     def _invalidate(self) -> None:
+        """输入或参数变了，作废已生成的帧。"""
         self._stop()
         self._frames = []
         self._clear_cache()
         self._index = 0
         self._tid = ""
         self._packed_size = 0
-        self._qr_version = None
+        self._raw_side = 0
+        self._groups = 0
         self.view.set_image(None)
         self.btn_play.setText("开始播放")
         self.btn_prev.setEnabled(False)
@@ -316,33 +331,79 @@ class SenderWindow(QWidget):
         self.lbl_status.setStyleSheet("")
         self.lbl_status.setText("等待输入" if not has_input else "点击「开始播放」生成二维码")
 
-    # 只缓存最近几张，十万帧也不会把内存吃光
-    CACHE_SIZE = 6
+    def _layout(self) -> None:
+        """按画布大小决定每屏排几行几列、每个模块占几像素。
 
-    def _clear_cache(self) -> None:
-        self._images.clear()
-        self._cache.clear()
+        屏幕对屏幕是像素级信道，2 像素/模块就够读。帧数不多时少排几个码，
+        把每个码放大——重复填满一屏纯属浪费。
+        """
+        area_w = max(160, self.view.width() - 24)
+        area_h = max(160, self.view.height() - 24)
+        raw = self._raw_side or 165
+        gap = 12
+        need = min(max(1, len(self._frames)), self.MAX_CODES)
 
-    def _image_at(self, index: int):
-        """按需渲染某一帧，避免一次性生成全部二维码。"""
-        cached = self._images.get(index)
+        def fit(box: int) -> tuple[int, int]:
+            cell = raw * box
+            cols = max(0, (area_w - gap) // (cell + gap))
+            rows = max(0, (area_h - gap) // (cell + gap))
+            return cols, rows
+
+        chosen = None
+        # 模块从 2px 往上试：越小格子越多，取第一个"够用但不浪费"的
+        for box in range(2, 14):
+            cols, rows = fit(box)
+            if cols >= 1 and rows >= 1 and cols * rows <= need:
+                chosen = (cols, rows, box)
+                break
+        if chosen is None:
+            for box in (2, 1):  # 都放不下就退到最密
+                cols, rows = fit(box)
+                if cols >= 1 and rows >= 1:
+                    chosen = (cols, rows, box)
+                    break
+        if chosen is None:  # 窗口极小，按整格缩放
+            chosen = (1, 1, max(1, min(area_w, area_h) // max(1, raw)))
+
+        cols, rows, box = chosen
+        while cols * rows > self.MAX_CODES:
+            if cols >= rows:
+                cols -= 1
+            else:
+                rows -= 1
+
+        self._cols = max(1, cols)
+        self._rows = max(1, rows)
+        self._box = box
+        self._per_screen = self._cols * self._rows
+        self._groups = (
+            (len(self._frames) + self._per_screen - 1) // self._per_screen
+            if self._frames
+            else 0
+        )
+        if self._index >= self._groups:
+            self._index = 0
+
+    def _canvas_at(self, group: int):
+        """取第 group 屏：把这一屏要显示的若干个码拼成一张画布。"""
+        cached = self._images.get(group)
         if cached is not None:
             return cached
 
-        side = max(240, min(self.view.width(), self.view.height()) - 28)
-        try:
-            image = pil_to_qimage(
-                render_fit(
-                    self._frames[index], ec=EC_LEVEL, target=side, version=self._qr_version
-                )
-            )
-        except Exception:  # 版本对不上就退回自动适配
-            image = pil_to_qimage(render_fit(self._frames[index], ec=EC_LEVEL, target=side))
-        self._images[index] = image
-        self._cache.append(index)
+        total = len(self._frames)
+        start = group * self._per_screen
+        tiles = [
+            code_image(self._frames[(start + offset) % total], EC_LEVEL)
+            for offset in range(self._per_screen)
+        ]
+        cell = (self._raw_side or tiles[0].width()) * self._box
+        canvas = compose(tiles, self._cols, self._rows, cell)
+
+        self._images[group] = canvas
+        self._cache.append(group)
         while len(self._cache) > self.CACHE_SIZE:
             self._images.pop(self._cache.pop(0), None)
-        return image
+        return canvas
 
     def _build(self) -> bool:
         data, _source = self._payload()
@@ -374,24 +435,29 @@ class SenderWindow(QWidget):
         self._tid = frames[0].tid
         self._raw_size = len(data)
         self._packed_size = packed
-        # 整批帧长度一致，版本算一次就够，省掉每帧的版本搜索
-        self._qr_version = make_qr(texts[0], ec=EC_LEVEL).version
-        self.view.set_image(self._image_at(0))
-        self.btn_prev.setEnabled(len(texts) > 1)
-        self.btn_next.setEnabled(len(texts) > 1)
+        # 所有帧长度一致，二维码边长也就固定，量一次即可
+        _, self._raw_side = code_bitmap(texts[0], ec=EC_LEVEL)
+        self._layout()
+
+        self.view.set_image(self._canvas_at(0))
+        self.btn_prev.setEnabled(self._groups > 1)
+        self.btn_next.setEnabled(self._groups > 1)
         self._update_status()
         return True
 
     def _update_status(self) -> None:
         if not self._frames:
             return
-        total = len(self._frames)
-        parts = [f"第 {self._index + 1}/{total} 帧"]
-        if self._packed_size and self._packed_size < self._raw_size:
-            parts.append(f"{_human(self._raw_size)} → {_human(self._packed_size)}")
+        parts = [f"第 {self._index + 1}/{self._groups} 屏"]
+        if self._per_screen > 1:
+            parts.append(f"每屏 {self._cols}×{self._rows}（{self._per_screen} 码）")
         else:
-            parts.append(_human(self._raw_size))
-        seconds = total * self.spin_interval.value()
+            parts.append("单码")
+        start = self._index * self._per_screen
+        shown = min(self._per_screen, max(0, len(self._frames) - start)) or 1
+        average = self._packed_size / max(1, len(self._frames))
+        parts.append(f"约 {_human(int(average * shown))}/屏")
+        seconds = self._groups * self.spin_interval.value()
         if seconds >= 90:
             parts.append(f"一轮约 {_duration(seconds)}")
         parts.append(f"ID {self._tid}")
@@ -407,7 +473,7 @@ class SenderWindow(QWidget):
         if not self._frames and not self._build():
             return
 
-        if len(self._frames) == 1:
+        if self._groups == 1:
             self._update_status()
         self._timer.start(int(self.spin_interval.value() * 1000))
         self.btn_play.setText("暂停")
@@ -417,10 +483,10 @@ class SenderWindow(QWidget):
             self._timer.stop()
 
     def _advance(self) -> None:
-        if len(self._frames) <= 1:
+        if self._groups <= 1:
             return
-        self._index = (self._index + 1) % len(self._frames)
-        self.view.set_image(self._image_at(self._index))
+        self._index = (self._index + 1) % self._groups
+        self.view.set_image(self._canvas_at(self._index))
         self._update_status()
 
     def _step(self, delta: int) -> None:
@@ -428,15 +494,18 @@ class SenderWindow(QWidget):
             return
         self._stop()
         self.btn_play.setText("继续播放")
-        self._index = (self._index + delta) % len(self._frames)
-        self.view.set_image(self._image_at(self._index))
+        self._index = (self._index + delta) % self._groups
+        self.view.set_image(self._canvas_at(self._index))
         self._update_status()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if self._frames:
-            self._clear_cache()
-            self.view.set_image(self._image_at(self._index))
+        if not self._frames:
+            return
+        self._layout()
+        self._clear_cache()
+        self.view.set_image(self._canvas_at(self._index))
+        self._update_status()
 
     def _on_interval_changed(self) -> None:
         if self._timer.isActive():

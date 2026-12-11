@@ -98,12 +98,31 @@ def _check_capture() -> str:
     return f"屏幕抓取 OK（{frame.shape[1]}×{frame.shape[0]}）"
 
 
+def _check_window() -> str:
+    from .gui import win32
+
+    if not win32.IS_WINDOWS:
+        return "跳过（非 Windows 平台）"
+
+    probe = win32.window_at(8, 8)
+    if not probe:
+        raise RuntimeError("WindowFromPoint 没有返回窗口句柄")
+
+    root = win32.root_window(probe)
+    name = win32.title(root)[:24] or "（无标题）"
+    rect = win32.client_rect(root)
+    if not rect or rect[2] <= 0:
+        raise RuntimeError("读不到窗口客户区")
+    return f"窗口 API OK（{name} · {rect[2]}×{rect[3]}）"
+
+
 CHECKS = [
     ("协议", _check_protocol),
     ("编码", _check_encode),
     ("解码", _check_decode),
     ("Qt", _check_qt),
     ("抓屏", _check_capture),
+    ("窗口", _check_window),
 ]
 
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QTimer
+from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QDialog,
@@ -27,6 +28,15 @@ from PySide6.QtWidgets import (
 from ..decoder import QrScanner, engine_name
 from ..protocol import Transfer
 from .capture import Region, ScreenGrabber, virtual_bounds
+from . import win32
+from .window_lock import (
+    WindowTracker,
+    check_target,
+    supported,
+    title_of,
+    to_physical,
+    window_under,
+)
 from .region import show_selector
 from .theme import QSS, SUCCESS
 from .widgets import RegionPreview
@@ -120,6 +130,10 @@ class ReceiverWindow(QWidget):
         self._is_text = False
         self._out_path = out_path
         self._selector = None  # 必须持有引用，否则遮罩会被回收
+        self._tracker: WindowTracker | None = None
+        self._locked_hwnd = 0
+        self._lock_title = ""
+        self._user_stopped = False
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -159,6 +173,8 @@ class ReceiverWindow(QWidget):
         self.btn_pick = QPushButton("框选二维码区域")
         self.btn_pick.setObjectName("Primary")
         self.btn_pick.clicked.connect(self._pick_region)
+        self.btn_lock = QPushButton("锁定窗口")
+        self.btn_lock.clicked.connect(self._lock_window)
         self.btn_coords = QPushButton("手动输入坐标…")
         self.btn_coords.clicked.connect(self._ask_coords)
         self.btn_stop = QPushButton("停止")
@@ -166,6 +182,7 @@ class ReceiverWindow(QWidget):
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop_scan)
         actions.addWidget(self.btn_pick)
+        actions.addWidget(self.btn_lock)
         actions.addWidget(self.btn_coords)
         actions.addWidget(self.btn_stop)
         actions.addStretch(1)
@@ -174,6 +191,11 @@ class ReceiverWindow(QWidget):
         self.lbl_region = QLabel("区域：未选择")
         self.lbl_region.setObjectName("Stat")
         card_layout.addWidget(self.lbl_region)
+
+        self.lbl_lock = QLabel("")
+        self.lbl_lock.setObjectName("Muted")
+        self.lbl_lock.setVisible(False)
+        card_layout.addWidget(self.lbl_lock)
 
         self.lbl_warn = QLabel("")
         self.lbl_warn.setObjectName("Warn")
@@ -246,6 +268,7 @@ class ReceiverWindow(QWidget):
     # ---------------- 选区 ----------------
 
     def _pick_region(self) -> None:
+        self._unlock(silent=True)   # 手动框选优先于锁定
         self._stop_scan()
         self.hide()
         # 等窗口真正隐藏，避免把自己拍进去
@@ -275,38 +298,168 @@ class ReceiverWindow(QWidget):
         self.show()
         self._apply_region(rect)
 
+    # ---------------- 锁定窗口 ----------------
+
+    def _lock_window(self) -> None:
+        if not supported():
+            QMessageBox.information(
+                self, "不支持", "当前系统不支持锁定窗口，请改用「框选二维码区域」。"
+            )
+            return
+        if self._tracker is not None:
+            self._unlock()
+            return
+
+        self._pause_scan()
+        self.hide()
+        QTimer.singleShot(160, self._open_picker)
+
+    def _open_picker(self) -> None:
+        self._selector = show_selector(
+            self._on_window_picked, self._on_cancelled, click_mode=True
+        )
+        QTimer.singleShot(400, self._ensure_selector_alive)
+
+    def _on_window_picked(self, point, retry: bool = True) -> None:
+        self._selector = None
+        x, y = to_physical(point.x(), point.y())
+        hwnd = window_under(x, y)
+
+        if retry and win32.process_id(hwnd) == os.getpid():
+            # 遮罩可能还没来得及从屏幕上消失，取到的会是自己，稍等再取一次
+            QTimer.singleShot(160, lambda: self._on_window_picked(point, retry=False))
+            return
+
+        self.show()
+        self._lock(hwnd)
+
+    def _lock(self, hwnd: int) -> bool:
+        reason = check_target(hwnd)
+        if reason:
+            self.show()
+            QMessageBox.information(self, "无法锁定", reason)
+            return False
+
+        self._unlock(silent=True)
+        tracker = WindowTracker(self)
+        tracker.moved.connect(self._on_target_moved)
+        tracker.minimized.connect(self._on_target_minimized)
+        tracker.closed.connect(self._on_target_closed)
+        if not tracker.attach(hwnd):
+            QMessageBox.warning(self, "锁定失败", "这个窗口已经关闭，或者读不到它的位置。")
+            self.show()
+            return False
+
+        self._tracker = tracker
+        self._locked_hwnd = hwnd
+        self._lock_title = title_of(hwnd)
+        self.btn_lock.setText("解除锁定")
+        self.lbl_lock.setText(f"已锁定：{self._lock_title}")
+        self.lbl_lock.setVisible(True)
+        self.lbl_warn.setVisible(False)
+        # 锁定期间压在最上层，别被别的窗口盖住
+        self._set_topmost(True)
+
+        rect = tracker.rect
+        if rect.isValid():
+            self._apply_region(rect, reset=True)
+        else:
+            self._on_target_minimized(True)
+        return True
+
+    def _unlock(self, silent: bool = False) -> None:
+        if self._tracker is None:
+            return
+        self._tracker.detach()
+        self._tracker.deleteLater()
+        self._tracker = None
+        self._locked_hwnd = 0
+        self._lock_title = ""
+        self.btn_lock.setText("锁定窗口")
+        self.lbl_lock.setVisible(False)
+        self._set_topmost(False)
+        if not silent:
+            self.lbl_warn.setText("已解除锁定，当前区域保持不变。")
+            self.lbl_warn.setVisible(True)
+
+    def _set_topmost(self, on: bool) -> None:
+        current = bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        if current == on:
+            return
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        self.show()  # 改窗口标志会重建句柄，得重新显示
+
+    def _on_target_moved(self, rect: QRect) -> None:
+        if self._tracker is None or not rect.isValid():
+            return
+        self._apply_region(rect, reset=False, announce=False)
+
+    def _on_target_minimized(self, minimized: bool) -> None:
+        if self._tracker is None:
+            return
+        if minimized:
+            self._pause_scan()
+            self.lbl_lock.setText(f"已锁定：{self._lock_title}（目标已最小化，暂停识别）")
+            self.lbl_warn.setText("目标窗口已最小化，恢复后会自动继续。")
+            self.lbl_warn.setVisible(True)
+            return
+
+        self.lbl_warn.setVisible(False)
+        self.lbl_lock.setText(f"已锁定：{self._lock_title}")
+        rect = self._tracker.rect
+        if rect.isValid():
+            self._apply_region(rect, reset=False, announce=False)
+        if not self._user_stopped:
+            self._start_scan()
+
+    def _on_target_closed(self) -> None:
+        name = self._lock_title or "目标窗口"
+        self._unlock(silent=True)
+        self.lbl_warn.setText(f"「{name}」已关闭，锁定已解除。请重新框选或锁定窗口。")
+        self.lbl_warn.setVisible(True)
+
     def _ask_coords(self) -> None:
         current = self.region.to_qrect() if self.region else None
         dialog = CoordDialog(self, current)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._apply_region(dialog.rect())
 
-    def _apply_region(self, rect: QRect) -> None:
+    def _apply_region(self, rect: QRect, reset: bool = True, announce: bool = True) -> bool:
+        """设置识别区域。
+
+        reset=False 用于跟随目标窗口——只换区域，不清空已经收到的进度。
+        """
         bounds = virtual_bounds()
         clipped = rect.intersected(bounds)
         if clipped.width() < self.MIN_SIDE or clipped.height() < self.MIN_SIDE:
-            QMessageBox.warning(self, "区域太小", "选中的区域太小，请重新框选一个能放下二维码的范围。")
-            return
+            if reset:
+                QMessageBox.warning(
+                    self, "区域太小", "选中的区域太小，请重新框选一个能放下二维码的范围。"
+                )
+            return False
 
         self.region = Region.from_qrect(clipped)
         self.lbl_region.setText(f"区域：{self.region} 像素")
 
-        self.scanner.receiver.reset()
-        self._ticks = 0
-        self._transfer = None
-        self.bar.setRange(0, 1)
-        self.bar.setValue(0)
-        self.result.clear()
-        self.lbl_meta.setText("")
-        self.lbl_progress.setStyleSheet("")
-        self.btn_copy.setEnabled(False)
-        self.btn_save.setEnabled(False)
-        self.preview.clear()
+        if reset:
+            self.scanner.receiver.reset()
+            self._ticks = 0
+            self._transfer = None
+            self.bar.setRange(0, 1)
+            self.bar.setValue(0)
+            self.result.clear()
+            self.lbl_meta.setText("")
+            self.lbl_progress.setStyleSheet("")
+            self.btn_copy.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.preview.clear()
 
-        self._avoid_overlap()
-        self._start_scan()
+        self._avoid_overlap(announce=announce)
+        if reset or (not self._timer.isActive() and not self._user_stopped):
+            self._start_scan()
+        return True
 
-    def _avoid_overlap(self) -> None:
+    def _avoid_overlap(self, announce: bool = True) -> None:
         """接收窗口要是压在二维码上，抓到的就是自己，得先让开（放不下就缩小）。"""
         if self.region is None:
             return
@@ -368,19 +521,28 @@ class ReceiverWindow(QWidget):
             max(self.minimumHeight(), height - (frame.height() - self.height())),
         )
 
-        shrunk = "，并缩小了窗口" if not fitting else ""
-        self.lbl_warn.setText(f"已自动移开窗口{shrunk}，避免挡住二维码。")
-        self.lbl_warn.setVisible(True)
+        if announce:
+            shrunk = "，并缩小了窗口" if not fitting else ""
+            self.lbl_warn.setText(f"已自动移开窗口{shrunk}，避免挡住二维码。")
+            self.lbl_warn.setVisible(True)
 
     # ---------------- 扫描 ----------------
 
     def _start_scan(self) -> None:
+        self._user_stopped = False
         self.btn_stop.setEnabled(True)
         self.lbl_progress.setText("正在寻找二维码…")
         self.preview.set_state(RegionPreview.SCANNING)
         self._timer.start(POLL_MS)
 
     def _stop_scan(self) -> None:
+        """用户按了「停止」——跟随刷新时不能自动把扫描又打开。"""
+        self._user_stopped = True
+        self._timer.stop()
+        self.btn_stop.setEnabled(False)
+
+    def _pause_scan(self) -> None:
+        """内部暂停（目标最小化等），恢复时还能自己接着扫。"""
         self._timer.stop()
         self.btn_stop.setEnabled(False)
 
@@ -484,6 +646,7 @@ class ReceiverWindow(QWidget):
         self.lbl_meta.setText(f"已保存到 {path}")
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._unlock(silent=True)
         self._timer.stop()
         self.grabber.close()
         super().closeEvent(event)

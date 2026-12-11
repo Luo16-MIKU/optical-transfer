@@ -119,10 +119,32 @@ def make_icon() -> None:
 DROP_BINARIES = ("opengl32sw.dll",)
 
 SPEC_HEAD = '''# -*- mode: python ; coding: utf-8 -*-
+import os as _os
+from PySide6 import __file__ as _pyside_init
+
+# zxingcpp.pyd 用到 C++ 运行库，PyInstaller 不一定会放进根目录，
+# 缺了就会在 import zxingcpp 时报"DLL load failed"。显式补上。
+_msvc = []
+for _name in ("MSVCP140.dll", "MSVCP140_1.dll", "MSVCP140_2.dll"):
+    _path = _os.path.join(_os.path.dirname(_pyside_init), _name)
+    if _os.path.exists(_path):
+        _msvc.append((_path, "."))
+
+# zxingcpp.pyd 直接依赖 numpy 自带的改名版 C++ 运行库（msvcp140-<hash>.dll）。
+# 它平时躺在 numpy.libs/ 子目录里，而加载器只查根目录，所以必须复制一份过去，
+# 否则会出现 "ImportError: DLL load failed while importing zxingcpp"。
+_site_packages = _os.path.dirname(_os.path.dirname(_pyside_init))
+_numpy_libs = _os.path.join(_site_packages, "numpy.libs")
+if _os.path.isdir(_numpy_libs):
+    for _file in _os.listdir(_numpy_libs):
+        _low = _file.lower()
+        if _low.startswith("msvcp140") and _low.endswith(".dll"):
+            _msvc.append((_os.path.join(_numpy_libs, _file), "."))
+
 a = Analysis(
     [{script!r}],
     pathex=[{root!r}],
-    binaries=[],
+    binaries=_msvc,
     datas=[],
     hiddenimports={hidden!r},
     hookspath=[],

@@ -18,12 +18,14 @@ class RegionSelector(QWidget):
     """
 
     selected = Signal(QRect)  # 全局屏幕坐标（逻辑像素）
+    picked = Signal(QPoint)   # 点击选窗口模式：点中的全局坐标
     cancelled = Signal()
 
     MIN_SIDE = 24
 
-    def __init__(self, screen=None) -> None:
+    def __init__(self, screen=None, click_mode: bool = False) -> None:
         super().__init__()
+        self._click_mode = click_mode
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -32,7 +34,7 @@ class RegionSelector(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setWindowTitle("框选二维码区域")
+        self.setWindowTitle("选择窗口" if click_mode else "框选二维码区域")
 
         self._screen = screen or QGuiApplication.primaryScreen() or QGuiApplication.screens()[0]
         self.setScreen(self._screen)
@@ -125,7 +127,10 @@ class RegionSelector(QWidget):
         painter.drawText(QRect(x, y, width, height), Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_hint(self, painter: QPainter) -> None:
-        text = "拖动鼠标框选二维码所在区域    Esc 或右键取消"
+        if self._click_mode:
+            text = "点击要锁定的窗口（正在显示二维码的那个）    Esc 或右键取消"
+        else:
+            text = "拖动鼠标框选二维码所在区域    Esc 或右键取消"
         painter.setFont(QFont("Microsoft YaHei UI", 11))
         metrics = painter.fontMetrics()
         width = metrics.horizontalAdvance(text) + 36
@@ -146,6 +151,11 @@ class RegionSelector(QWidget):
         return QRect(self._origin, self._current).normalized()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._click_mode:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._origin = event.position().toPoint()
+            return
+
         if event.button() == Qt.MouseButton.RightButton:
             self._finish(None)
             return
@@ -161,6 +171,15 @@ class RegionSelector(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._click_mode:
+            if event.button() != Qt.MouseButton.LeftButton or self._origin is None:
+                return
+            self._origin = None
+            point = self.mapToGlobal(event.position().toPoint())
+            self.picked.emit(point)
+            self.close()
+            return
+
         if not self._has_selection or event.button() != Qt.MouseButton.LeftButton:
             return
         self._has_selection = False
@@ -196,16 +215,20 @@ class SelectionSession:
     否则 Python 会立刻回收，表现为"点了框选，窗口一闪就没了"。
     """
 
-    def __init__(self, on_selected, on_cancelled, screens=None) -> None:
+    def __init__(self, on_selected, on_cancelled, screens=None, click_mode=False) -> None:
         self._on_selected = on_selected
         self._on_cancelled = on_cancelled
+        self._click_mode = click_mode
         self._done = False
         self._selectors: list[RegionSelector] = []
 
         targets = list(screens) if screens else list(QGuiApplication.screens())
         for screen in targets:
-            selector = RegionSelector(screen)
-            selector.selected.connect(self._on_finished)
+            selector = RegionSelector(screen, click_mode=click_mode)
+            if click_mode:
+                selector.picked.connect(self._on_picked)
+            else:
+                selector.selected.connect(self._on_finished)
             selector.cancelled.connect(self._on_aborted)
             self._selectors.append(selector)
 
@@ -238,6 +261,13 @@ class SelectionSession:
         self._close_all()
         self._on_selected(rect)
 
+    def _on_picked(self, point: QPoint) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._close_all()
+        self._on_selected(point)
+
     def _on_aborted(self) -> None:
         if self._done:
             return
@@ -246,11 +276,14 @@ class SelectionSession:
         self._on_cancelled()
 
 
-def show_selector(on_selected, on_cancelled, screens=None) -> SelectionSession:
-    """弹出覆盖所有屏幕的框选遮罩，回调拿 QRect（全局坐标）。
+def show_selector(
+    on_selected, on_cancelled, screens=None, click_mode: bool = False
+) -> SelectionSession:
+    """弹出覆盖所有屏幕的遮罩。
 
-    想只在一块屏幕上框选，就把 screens 限定成那一块。
+    click_mode=False 时拖框选区域，回调拿 QRect；
+    click_mode=True 时点一下选窗口，回调拿 QPoint。
     """
-    session = SelectionSession(on_selected, on_cancelled, screens)
+    session = SelectionSession(on_selected, on_cancelled, screens, click_mode=click_mode)
     session.start()
     return session
