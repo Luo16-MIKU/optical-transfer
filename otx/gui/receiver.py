@@ -1,0 +1,533 @@
+"""接收端窗口：在屏幕上框一块区域，自动识别里面的二维码。"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QRect, QTimer
+from PySide6.QtGui import QGuiApplication, QShortcut, QKeySequence
+from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..decoder import QrScanner, engine_name
+from ..protocol import Transfer
+from .capture import Region, ScreenGrabber, virtual_bounds
+from .region import show_selector
+from .theme import QSS, SUCCESS
+from .widgets import RegionPreview
+
+POLL_MS = 45        # 抓屏间隔
+DECODE_EVERY = 2    # 每两次抓屏做一次识别，省 CPU
+
+
+def _human(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / 1024 / 1024:.2f} MB"
+
+
+def _hexdump(data: bytes, width: int = 16) -> str:
+    lines = []
+    for offset in range(0, len(data), width):
+        chunk = data[offset : offset + width]
+        hex_part = " ".join(f"{b:02X}" for b in chunk)
+        ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"{offset:08X}  {hex_part:<{width * 3}}  {ascii_part}")
+    return "\n".join(lines)
+
+
+class CoordDialog(QDialog):
+    """手动指定区域，坐标按屏幕逻辑像素填写。"""
+
+    def __init__(self, parent=None, current: QRect | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("手动指定区域")
+        self.setStyleSheet(QSS)
+        self.setMinimumWidth(320)
+
+        self.spin_x = QSpinBox()
+        self.spin_y = QSpinBox()
+        self.spin_w = QSpinBox()
+        self.spin_h = QSpinBox()
+        for spin, low, high, value in (
+            (self.spin_x, -20000, 20000, current.x() if current else 0),
+            (self.spin_y, -20000, 20000, current.y() if current else 0),
+            (self.spin_w, 24, 20000, current.width() if current else 600),
+            (self.spin_h, 24, 20000, current.height() if current else 600),
+        ):
+            spin.setRange(low, high)
+            spin.setValue(value)
+
+        form = QFormLayout()
+        form.addRow("左上角 X", self.spin_x)
+        form.addRow("左上角 Y", self.spin_y)
+        form.addRow("宽度", self.spin_w)
+        form.addRow("高度", self.spin_h)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        tip = QLabel("坐标与系统截图工具显示的一致；不确定就先用「框选」。")
+        tip.setObjectName("Subtitle")
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        layout.addWidget(buttons)
+
+    def rect(self) -> QRect:
+        return QRect(
+            self.spin_x.value(), self.spin_y.value(),
+            self.spin_w.value(), self.spin_h.value(),
+        )
+
+
+class ReceiverWindow(QWidget):
+    MIN_SIDE = 24
+
+    def __init__(self, out_path: str | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle("OTX 接收端 · 框选识别")
+        self.resize(720, 900)
+        self.setMinimumSize(460, 420)
+        self.setStyleSheet(QSS)
+
+        self.scanner = QrScanner()
+        self.grabber = ScreenGrabber()
+        self.region: Region | None = None
+        self._ticks = 0
+        self._transfer: Transfer | None = None
+        self._is_text = False
+        self._out_path = out_path
+        self._selector = None  # 必须持有引用，否则遮罩会被回收
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+        self._build_ui()
+        self._center()
+
+        shortcut = QShortcut(QKeySequence("Ctrl+R"), self)
+        shortcut.activated.connect(self._pick_region)
+
+    # ---------------- 界面 ----------------
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        header = QVBoxLayout()
+        header.setSpacing(2)
+        title = QLabel("OTX 接收端")
+        title.setObjectName("Title")
+        subtitle = QLabel("框选屏幕上二维码所在的区域，自动识别并还原内容")
+        subtitle.setObjectName("Subtitle")
+        header.addWidget(title)
+        header.addWidget(subtitle)
+        root.addLayout(header)
+
+        # 操作卡片
+        card = QFrame()
+        card.setObjectName("Card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 12, 12, 12)
+        card_layout.setSpacing(8)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.btn_pick = QPushButton("框选二维码区域")
+        self.btn_pick.setObjectName("Primary")
+        self.btn_pick.clicked.connect(self._pick_region)
+        self.btn_coords = QPushButton("手动输入坐标…")
+        self.btn_coords.clicked.connect(self._ask_coords)
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setObjectName("Ghost")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self._stop_scan)
+        actions.addWidget(self.btn_pick)
+        actions.addWidget(self.btn_coords)
+        actions.addWidget(self.btn_stop)
+        actions.addStretch(1)
+        card_layout.addLayout(actions)
+
+        self.lbl_region = QLabel("区域：未选择")
+        self.lbl_region.setObjectName("Stat")
+        card_layout.addWidget(self.lbl_region)
+
+        self.lbl_warn = QLabel("")
+        self.lbl_warn.setObjectName("Warn")
+        self.lbl_warn.setWordWrap(True)
+        self.lbl_warn.setVisible(False)
+        card_layout.addWidget(self.lbl_warn)
+        root.addWidget(card)
+
+        # 实时预览
+        self.preview = RegionPreview()
+        root.addWidget(self.preview, 3)
+
+        # 进度
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(10)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        self.lbl_progress = QLabel("等待框选")
+        self.lbl_progress.setObjectName("Stat")
+        self.lbl_progress.setMinimumWidth(210)
+        progress_row.addWidget(self.bar, 1)
+        progress_row.addWidget(self.lbl_progress)
+        root.addLayout(progress_row)
+
+        # 结果
+        result_header = QHBoxLayout()
+        result_label = QLabel("解析结果")
+        result_label.setObjectName("Muted")
+        result_header.addWidget(result_label)
+        result_header.addStretch(1)
+        self.lbl_meta = QLabel("")
+        self.lbl_meta.setObjectName("Stat")
+        result_header.addWidget(self.lbl_meta)
+        root.addLayout(result_header)
+
+        self.result = QPlainTextEdit()
+        self.result.setReadOnly(True)
+        self.result.setPlaceholderText("识别完成后，内容会显示在这里…")
+        self.result.setMinimumHeight(150)
+        root.addWidget(self.result, 2)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.btn_copy = QPushButton("复制")
+        self.btn_copy.setEnabled(False)
+        self.btn_copy.clicked.connect(self._copy)
+        self.btn_save = QPushButton("保存到文件…")
+        self.btn_save.setEnabled(False)
+        self.btn_save.clicked.connect(self._save)
+        bottom.addWidget(self.btn_copy)
+        bottom.addWidget(self.btn_save)
+        bottom.addStretch(1)
+        engine = QLabel(f"识别引擎 {engine_name()} · 全程本地")
+        engine.setObjectName("Stat")
+        bottom.addWidget(engine)
+        root.addLayout(bottom)
+
+    def _center(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        area = screen.availableGeometry()
+        width = min(self.width(), area.width() - 40)
+        height = min(self.height(), area.height() - 40)
+        self.resize(width, height)
+        self.move(area.center().x() - width // 2, area.center().y() - height // 2)
+
+    # ---------------- 选区 ----------------
+
+    def _pick_region(self) -> None:
+        self._stop_scan()
+        self.hide()
+        # 等窗口真正隐藏，避免把自己拍进去
+        QTimer.singleShot(160, self._open_selector)
+
+    def _open_selector(self) -> None:
+        # 所有屏幕都铺遮罩，副屏上的二维码也能框
+        self._selector = show_selector(self._on_selected, self._on_cancelled)
+        # 遮罩没起来就把窗口还原，别让用户面对一个空桌面
+        QTimer.singleShot(400, self._ensure_selector_alive)
+
+    def _ensure_selector_alive(self) -> None:
+        if self._selector is None:
+            return
+        if not self._selector.is_visible():
+            self._selector = None
+            self.show()
+            self.lbl_warn.setText("框选没能启动，请再点一次。若反复失败，试试「手动输入坐标…」。")
+            self.lbl_warn.setVisible(True)
+
+    def _on_cancelled(self) -> None:
+        self._selector = None
+        self.show()
+
+    def _on_selected(self, rect: QRect) -> None:
+        self._selector = None
+        self.show()
+        self._apply_region(rect)
+
+    def _ask_coords(self) -> None:
+        current = self.region.to_qrect() if self.region else None
+        dialog = CoordDialog(self, current)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._apply_region(dialog.rect())
+
+    def _apply_region(self, rect: QRect) -> None:
+        bounds = virtual_bounds()
+        clipped = rect.intersected(bounds)
+        if clipped.width() < self.MIN_SIDE or clipped.height() < self.MIN_SIDE:
+            QMessageBox.warning(self, "区域太小", "选中的区域太小，请重新框选一个能放下二维码的范围。")
+            return
+
+        self.region = Region.from_qrect(clipped)
+        self.lbl_region.setText(f"区域：{self.region} 像素")
+
+        self.scanner.receiver.reset()
+        self._ticks = 0
+        self._transfer = None
+        self.bar.setRange(0, 1)
+        self.bar.setValue(0)
+        self.result.clear()
+        self.lbl_meta.setText("")
+        self.lbl_progress.setStyleSheet("")
+        self.btn_copy.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.preview.clear()
+
+        self._avoid_overlap()
+        self._start_scan()
+
+    def _avoid_overlap(self) -> None:
+        """接收窗口要是压在二维码上，抓到的就是自己，得先让开（放不下就缩小）。"""
+        if self.region is None:
+            return
+        target = self.region.to_qrect()
+        # 按二维码所在的那块屏幕来算空位，跨屏框选时也成立
+        screen = QGuiApplication.screenAt(target.center()) or self.screen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        frame = self.frameGeometry()
+
+        if not frame.intersects(target):
+            self.lbl_warn.setVisible(False)
+            return
+
+        pad = 16
+        spaces = {
+            "left": QRect(area.left(), area.top(), max(0, target.left() - area.left()), area.height()),
+            "right": QRect(target.right() + 1, area.top(), max(0, area.right() - target.right()), area.height()),
+            "top": QRect(area.left(), area.top(), area.width(), max(0, target.top() - area.top())),
+            "bottom": QRect(area.left(), target.bottom() + 1, area.width(), max(0, area.bottom() - target.bottom())),
+        }
+
+        fitting = [
+            (name, space)
+            for name, space in spaces.items()
+            if space.width() >= frame.width() + pad * 2 and space.height() >= frame.height() + pad * 2
+        ]
+
+        if fitting:
+            name, space = max(fitting, key=lambda item: item[1].width() * item[1].height())
+            width, height = frame.width(), frame.height()
+        else:
+            name, space = max(spaces.items(), key=lambda item: item[1].width() * item[1].height())
+            width = min(frame.width(), space.width() - pad * 2)
+            height = min(frame.height(), space.height() - pad * 2)
+            if width < self.minimumWidth() or height < self.minimumHeight():
+                self.lbl_warn.setText(
+                    "接收窗口压住了二维码区域，四周也放不下。请换一块屏幕，或手动把窗口挪开、缩小。"
+                )
+                self.lbl_warn.setVisible(True)
+                return
+
+        # 外框左上角贴到可用空间里，再换算成客户区坐标
+        margin_left = self.geometry().left() - self.frameGeometry().left()
+        margin_top = self.geometry().top() - self.frameGeometry().top()
+
+        if name in ("left", "right"):
+            x = space.left() + pad
+            y = space.top() + pad
+        else:
+            x = space.left() + pad
+            y = space.top() + pad
+
+        self.setGeometry(
+            x + margin_left,
+            y + margin_top,
+            max(self.minimumWidth(), width - (frame.width() - self.width())),
+            max(self.minimumHeight(), height - (frame.height() - self.height())),
+        )
+
+        shrunk = "，并缩小了窗口" if not fitting else ""
+        self.lbl_warn.setText(f"已自动移开窗口{shrunk}，避免挡住二维码。")
+        self.lbl_warn.setVisible(True)
+
+    # ---------------- 扫描 ----------------
+
+    def _start_scan(self) -> None:
+        self.btn_stop.setEnabled(True)
+        self.lbl_progress.setText("正在寻找二维码…")
+        self.preview.set_state(RegionPreview.SCANNING)
+        self._timer.start(POLL_MS)
+
+    def _stop_scan(self) -> None:
+        self._timer.stop()
+        self.btn_stop.setEnabled(False)
+
+    def _tick(self) -> None:
+        if self.region is None:
+            return
+        self._ticks += 1
+
+        try:
+            frame = self.grabber.grab(self.region)
+        except Exception as exc:  # 抓屏失败（区域跑出屏幕等）
+            self._stop_scan()
+            self.lbl_progress.setText(f"抓屏失败：{exc}")
+            return
+
+        hit = False
+        if self._ticks % DECODE_EVERY == 0:
+            texts = self.scanner.read_texts(frame)
+            if texts:
+                hit = True
+                transfer = self.scanner.feed_texts(texts)
+                if transfer is not None:
+                    self.preview.set_frame(frame)
+                    self._finish(transfer)
+                    return
+
+        self.preview.set_frame(frame, caption=f"{self.region.w}×{self.region.h}")
+        self.preview.set_state(RegionPreview.HIT if hit else RegionPreview.SCANNING)
+        self._update_progress()
+
+    def _update_progress(self) -> None:
+        got, total = self.scanner.receiver.progress_of(self.scanner.receiver.last_tid)
+        if total:
+            self.bar.setRange(0, total)
+            self.bar.setValue(got)
+            self.lbl_progress.setText(f"已收 {got}/{total} 帧 · ID {self.scanner.receiver.last_tid}")
+        else:
+            self.bar.setRange(0, 1)
+            self.bar.setValue(0)
+            if self.scanner.receiver.foreign:
+                self.lbl_progress.setText("识别到二维码，但内容不是 OTX 帧")
+            else:
+                self.lbl_progress.setText("正在寻找二维码…")
+
+    def _finish(self, transfer: Transfer) -> None:
+        self._stop_scan()
+        self._transfer = transfer
+        self.preview.set_state(RegionPreview.HIT)
+        self.bar.setRange(0, transfer.frames)
+        self.bar.setValue(transfer.frames)
+        self.lbl_progress.setText(
+            f"完成 · {transfer.frames} 帧 · {_human(len(transfer.data))}"
+        )
+        self.lbl_progress.setStyleSheet(f"color: {SUCCESS};")
+        self.lbl_meta.setText(f"用时 {transfer.elapsed:.1f} 秒 · ID {transfer.tid}")
+
+        try:
+            text = transfer.data.decode("utf-8")
+        except UnicodeDecodeError:
+            self._is_text = False
+            head = transfer.data[:2048]
+            self.result.setPlainText(
+                f"（二进制数据，共 {len(transfer.data)} 字节，以下为前 {len(head)} 字节的十六进制）\n\n"
+                + _hexdump(head)
+            )
+        else:
+            self._is_text = True
+            self.result.setPlainText(text)
+
+        self.btn_copy.setEnabled(self._is_text)
+        self.btn_save.setEnabled(True)
+
+        if self._out_path:
+            try:
+                Path(self._out_path).write_bytes(transfer.data)
+                self.lbl_meta.setText(f"已自动保存到 {self._out_path}")
+            except OSError as exc:
+                self.lbl_meta.setText(f"自动保存失败：{exc}")
+
+    # ---------------- 结果操作 ----------------
+
+    def _copy(self) -> None:
+        if not self._is_text:
+            return
+        QGuiApplication.clipboard().setText(self.result.toPlainText())
+        self.lbl_meta.setText("已复制到剪贴板")
+
+    def _save(self) -> None:
+        if self._transfer is None:
+            return
+        default = "otx_received.txt" if self._is_text else "otx_received.bin"
+        path, _ = QFileDialog.getSaveFileName(self, "保存还原结果", default)
+        if not path:
+            return
+        try:
+            with open(path, "wb") as handle:
+                handle.write(self._transfer.data)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存失败", str(exc))
+            return
+        self.lbl_meta.setText(f"已保存到 {path}")
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        self.grabber.close()
+        super().closeEvent(event)
+        # 关掉主窗口就退出（因为下面把 quitOnLastWindowClosed 关了）
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.quit()
+
+
+def run(argv: list[str] | None = None) -> int:
+    """启动接收端窗口。
+
+    可选参数：
+        OTX-Receiver.exe --region 600,300,700,600   直接指定区域并开始扫描
+        OTX-Receiver.exe --region ... --out 结果.txt  收齐后自动保存
+    """
+    import argparse
+
+    from PySide6.QtWidgets import QApplication
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--region", help="x,y,w,h，单位与系统截图工具一致")
+    parser.add_argument("--out", help="收齐后自动保存到该文件")
+    known, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    # 框选时会临时藏起主窗口，绝不能让它以为"没窗口了"就退出
+    app.setQuitOnLastWindowClosed(False)
+
+    window = ReceiverWindow(out_path=known.out)
+    window.show()
+
+    if known.region:
+        try:
+            parts = [int(value) for value in known.region.replace(" ", "").split(",")]
+            if len(parts) != 4:
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(window, "参数不对", "--region 的格式是 x,y,w,h，例如 600,300,700,600")
+        else:
+            from PySide6.QtCore import QTimer
+
+            rect = QRect(*parts)
+            # 等窗口显示完再框，避免把自己算进去
+            QTimer.singleShot(200, lambda: window._apply_region(rect))
+
+    return app.exec()

@@ -1,0 +1,7 @@
+qrcode>=7.4
+Pillow>=9.1
+numpy>=1.24
+# 唯一的二维码识别引擎（摄像头能力已移除，不再需要 OpenCV）
+zxing-cpp>=2.0
+# 图形界面（otx sender / otx receiver）需要
+PySide6-Essentials>=6.5
