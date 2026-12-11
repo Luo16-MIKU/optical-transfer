@@ -35,9 +35,9 @@ DEFAULT_INTERVAL = 0.35  # 秒；不用等相机对焦
 DEFAULT_GAP = 12         # 码与码之间的留白（像素）
 
 # 极速模式：把影响速度的几项一次性拉到最激进
-FAST_INTERVAL = 0.3      # 帧间隔：渲染 30 个码约 176ms，再短就卡
-FAST_GAP = 4             # 最小留白
-FAST_MAX_CODES = 30      # 一屏最多排几个码（再多样解码就来不及）
+FAST_INTERVAL = 0.4      # 帧间隔：渲染 55 个码约 320ms，留出余量
+FAST_GAP = 0             # 不留额外留白：二维码自带 4 模块静区，够了
+FAST_MAX_CODES = 55      # 一屏最多排几个码；55 个解码约 100ms，接收端跟得上
 
 # 手动排列的预设
 LAYOUT_PRESETS = {
@@ -89,6 +89,7 @@ class SenderWindow(QWidget):
         self._box = 2
         self._per_screen = 1
         self._groups = 0
+        self._gap_px = 12
         self._index = 0
         self._tid = ""
         self._raw_size = 0
@@ -159,6 +160,7 @@ class SenderWindow(QWidget):
         self.lbl_source.setVisible(False)
         card_layout.addWidget(self.lbl_source)
         root.addWidget(card)
+        self.input_card = card
 
         # 参数
         options = QHBoxLayout()
@@ -213,7 +215,7 @@ class SenderWindow(QWidget):
         options.addSpacing(6)
         self.chk_fast = QCheckBox("极速模式")
         self.chk_fast.setToolTip(
-            "全屏 + 1 像素/模块 + 最小间距 + 0.3 秒节拍，单屏最多 30 个码，约 200 KB/s。\n"
+            "全屏 + 1 像素/模块 + 不留间距，单屏最多 55 个码，把屏幕铺满，约 270 KB/s。\n"
             "要求显示缩放 100%（125% 会把模块糊掉），接收端也要跟得上。"
         )
         self.chk_fast.toggled.connect(self._toggle_fast)
@@ -371,7 +373,7 @@ class SenderWindow(QWidget):
     # ---------------- 生成与播放 ----------------
 
     CACHE_SIZE = 3           # 整屏画布较大，缓存几屏就够
-    MAX_CODES = 24           # 一屏塞太多码，解码会变慢，24 个约 45ms
+    MAX_CODES = 30           # 一屏塞太多码，解码会变慢，30 个约 60ms
 
     def _clear_cache(self) -> None:
         self._images.clear()
@@ -420,10 +422,15 @@ class SenderWindow(QWidget):
         自动模式下：先用 2 像素/模块（屏幕是像素级信道，2 像素足够清楚），
         按空间排满，再把剩余空间还给模块，让二维码尽量大。
         """
-        area_w = max(160, self.view.width() - 24)
-        area_h = max(160, self.view.height() - 24)
+        # 排版全用**物理像素**：125%/150% 缩放下 1 逻辑像素不是 1 物理像素，
+        # 按逻辑像素排出来的 1px 模块会被插值成 1.25px，二维码就糊了。
+        dpr = self.devicePixelRatioF() or 1.0
+        # 只留 4 像素边距：多留一点就可能少排一整行
+        area_w = max(160, int((self.view.width() - 4) * dpr))
+        area_h = max(160, int((self.view.height() - 4) * dpr))
         raw = self._raw_side or 165
-        gap = self.spin_gap.value() if hasattr(self, "spin_gap") else DEFAULT_GAP
+        gap = int((self.spin_gap.value() if hasattr(self, "spin_gap") else DEFAULT_GAP) * dpr)
+        self._gap_px = gap
         cap = FAST_MAX_CODES if self.chk_fast.isChecked() else self.MAX_CODES
         need = min(max(1, len(self._frames)), cap)
         preset = self.combo_layout.currentText() if hasattr(self, "combo_layout") else "自动"
@@ -510,7 +517,14 @@ class SenderWindow(QWidget):
             for offset in range(self._per_screen)
         ]
         cell = (self._raw_side or tiles[0].width()) * self._box
-        canvas = compose(tiles, self._cols, self._rows, cell)
+        canvas = compose(
+            tiles,
+            self._cols,
+            self._rows,
+            cell,
+            gap=getattr(self, "_gap_px", 12),
+            dpr=self.devicePixelRatioF() or 1.0,
+        )
 
         self._images[group] = canvas
         self._cache.append(group)
@@ -641,6 +655,8 @@ class SenderWindow(QWidget):
             self.combo_box.setCurrentText("1 px")
             self.spin_gap.setValue(FAST_GAP)
             self.spin_interval.setValue(FAST_INTERVAL)
+            # 输入区在这一模式下用不上，收起来给画布腾高度——常常正好多排一行
+            self.input_card.setVisible(False)
             if not self.isFullScreen():
                 self.btn_full.setChecked(True)
         else:
@@ -650,12 +666,16 @@ class SenderWindow(QWidget):
                 self.combo_box.setCurrentText(saved[1])
                 self.spin_gap.setValue(saved[2])
                 self.spin_interval.setValue(saved[3])
+            self.input_card.setVisible(True)
             if self.isFullScreen():
                 self.btn_full.setChecked(False)
 
         for widget in controls:
             widget.setEnabled(not enabled)
-        self._relayout_now()
+
+        # 布局要等 Qt 重新排完再算，否则拿到的还是旧尺寸
+        self.layout().activate()
+        QTimer.singleShot(0, self._relayout_now)
 
     def _toggle_full(self) -> None:
         self.btn_full.setChecked(not self.btn_full.isChecked())

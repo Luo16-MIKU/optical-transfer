@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QRect, QSize, QTimer
@@ -35,7 +36,6 @@ from .theme import QSS, SUCCESS
 from .widgets import RegionPreview
 
 POLL_MS = 45        # 抓屏间隔
-DECODE_EVERY = 2    # 每两次抓屏做一次识别，省 CPU
 
 
 def _human(size: int) -> str:
@@ -131,7 +131,9 @@ class ReceiverWindow(QWidget):
         self._user_stopped = False
 
         self._timer = QTimer(self)
+        self._timer.setSingleShot(True)   # 解码完再排下一次，慢的时候自动拉长间隔
         self._timer.timeout.connect(self._tick)
+        self._scanning = False
 
         self._build_ui()
         self._center()
@@ -498,7 +500,7 @@ class ReceiverWindow(QWidget):
             self.preview.clear()
 
         self._avoid_overlap(announce=announce)
-        if reset or (not self._timer.isActive() and not self._user_stopped):
+        if reset or (not self._scanning and not self._user_stopped):
             self._start_scan()
         return True
 
@@ -573,19 +575,22 @@ class ReceiverWindow(QWidget):
 
     def _start_scan(self) -> None:
         self._user_stopped = False
+        self._scanning = True
         self.btn_stop.setEnabled(True)
         self.lbl_progress.setText("正在寻找二维码…")
         self.preview.set_state(RegionPreview.SCANNING)
-        self._timer.start(POLL_MS)
+        self._timer.start(0)
 
     def _stop_scan(self) -> None:
         """用户按了「停止」——跟随刷新时不能自动把扫描又打开。"""
         self._user_stopped = True
+        self._scanning = False
         self._timer.stop()
         self.btn_stop.setEnabled(False)
 
     def _pause_scan(self) -> None:
         """内部暂停（目标最小化等），恢复时还能自己接着扫。"""
+        self._scanning = False
         self._timer.stop()
         self.btn_stop.setEnabled(False)
 
@@ -593,6 +598,7 @@ class ReceiverWindow(QWidget):
         if self.region is None:
             return
         self._ticks += 1
+        started = time.perf_counter()
 
         try:
             frame = self.grabber.grab(self.region)
@@ -602,19 +608,26 @@ class ReceiverWindow(QWidget):
             return
 
         hit = False
-        if self._ticks % DECODE_EVERY == 0:
-            texts = self.scanner.read_texts(frame)
-            if texts:
-                hit = True
-                transfer = self.scanner.feed_texts(texts)
-                if transfer is not None:
-                    self.preview.set_frame(frame)
-                    self._finish(transfer)
-                    return
+        texts = self.scanner.read_texts(frame)
+        if texts:
+            hit = True
+            transfer = self.scanner.feed_texts(texts)
+            if transfer is not None:
+                self.preview.set_frame(frame)
+                self._finish(transfer)
+                return
 
         self.preview.set_frame(frame, caption=f"{self.region.w}×{self.region.h}")
         self.preview.set_state(RegionPreview.HIT if hit else RegionPreview.SCANNING)
         self._update_progress()
+        self._schedule_next(started)
+
+    def _schedule_next(self, started: float) -> None:
+        """按这次解码的实际耗时排下一拍：一屏几十个码时别把界面卡死。"""
+        if not self._scanning:
+            return
+        elapsed = (time.perf_counter() - started) * 1000
+        self._timer.start(int(max(POLL_MS, elapsed * 0.8)))
 
     def _update_progress(self) -> None:
         got, total = self.scanner.receiver.progress_of(self.scanner.receiver.last_tid)

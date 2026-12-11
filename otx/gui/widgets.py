@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRect, Qt
+from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -61,24 +61,25 @@ class QrView(QWidget):
 
         # 必须按画布本身的宽高比缩放：一屏多个码时画布是宽的，
         # 硬塞进正方形会被横向压扁，二维码就变形了。
-        available_w = max(24, self.width() - 28)
-        available_h = max(24, self.height() - 28)
         canvas = self._image
-        if canvas.width() <= available_w and canvas.height() <= available_h:
-            # 放得下就按原样 1:1 画，绝不缩放——缩放会让模块宽度忽大忽小
-            width, height = canvas.width(), canvas.height()
+        # 全程用**物理像素**算位置：125% 缩放下居中偏移很容易落在半像素上，
+        # 一旦不是整数就会被重采样，模块糊掉、成片识别失败。
+        ratio = canvas.devicePixelRatio() or 1.0
+        device_w = self.width() * ratio
+        device_h = self.height() * ratio
+        if canvas.width() <= device_w and canvas.height() <= device_h:
+            width, height = canvas.width(), canvas.height()   # 放得下就 1:1，绝不缩放
         else:
-            scale = min(available_w / canvas.width(), available_h / canvas.height())
+            scale = min(device_w / canvas.width(), device_h / canvas.height())
             width = max(1, int(canvas.width() * scale))
             height = max(1, int(canvas.height() * scale))
-        target = QRect(
-            (self.width() - width) // 2,
-            (self.height() - height) // 2,
-            width,
-            height,
-        )
+
+        # 偏移取整到物理像素，再换算回逻辑坐标交给 QRectF
+        left = int((device_w - width) / 2)
+        top = int((device_h - height) / 2)
+        target = QRectF(left / ratio, top / ratio, width / ratio, height / ratio)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.drawImage(target, self._image)
+        painter.drawImage(target, canvas)
 
 
 class RegionPreview(QWidget):

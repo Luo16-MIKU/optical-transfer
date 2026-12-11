@@ -22,8 +22,14 @@ def code_image(text: str, ec: str = "L") -> QImage:
     return QImage(data, side, side, side, QImage.Format.Format_Grayscale8).copy()
 
 
-def compose(images, cols: int, rows: int, cell: int, gap: int = GAP) -> QImage:
-    """把若干二维码按 cols×rows 排到一张画布上，每个占 cell×cell 像素。"""
+def compose(
+    images, cols: int, rows: int, cell: int, gap: int = GAP, dpr: float = 1.0
+) -> QImage:
+    """把若干二维码按 cols×rows 排到一张画布上，每个占 cell×cell 像素。
+
+    cell 和 gap 都是**物理像素**；dpr 只影响 Qt 绘制时的逻辑尺寸，
+    这样每个模块正好落在整数个物理像素上，缩放屏也不会被插值糊掉。
+    """
     if not images:
         raise ValueError("没有可排版的二维码")
 
@@ -41,4 +47,6 @@ def compose(images, cols: int, rows: int, cell: int, gap: int = GAP) -> QImage:
         y = gap + row * (cell + gap)
         painter.drawImage(QRect(x, y, cell, cell), image)
     painter.end()
+    if dpr and abs(dpr - 1.0) > 0.01:
+        canvas.setDevicePixelRatio(dpr)
     return canvas
