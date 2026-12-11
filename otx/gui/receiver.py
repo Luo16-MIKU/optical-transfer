@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtCore import QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QDialog,
@@ -28,16 +28,9 @@ from PySide6.QtWidgets import (
 from ..decoder import QrScanner, engine_name
 from ..protocol import Transfer
 from .capture import Region, ScreenGrabber, virtual_bounds
-from . import win32
-from .window_lock import (
-    WindowTracker,
-    check_target,
-    supported,
-    title_of,
-    to_physical,
-    window_under,
-)
-from .region import show_selector
+from .window_lock import WindowTracker, check_target, supported, title_of
+from .window_picker import WindowPickerDialog
+from .region import show_region_in, show_selector
 from .theme import QSS, SUCCESS
 from .widgets import RegionPreview
 
@@ -133,6 +126,7 @@ class ReceiverWindow(QWidget):
         self._tracker: WindowTracker | None = None
         self._locked_hwnd = 0
         self._lock_title = ""
+        self._lock_offset = QRect()
         self._user_stopped = False
 
         self._timer = QTimer(self)
@@ -301,6 +295,7 @@ class ReceiverWindow(QWidget):
     # ---------------- 锁定窗口 ----------------
 
     def _lock_window(self) -> None:
+        """先选窗口，再在该窗口里框选区域。"""
         if not supported():
             QMessageBox.information(
                 self, "不支持", "当前系统不支持锁定窗口，请改用「框选二维码区域」。"
@@ -310,33 +305,14 @@ class ReceiverWindow(QWidget):
             self._unlock()
             return
 
-        self._pause_scan()
-        self.hide()
-        QTimer.singleShot(160, self._open_picker)
-
-    def _open_picker(self) -> None:
-        self._selector = show_selector(
-            self._on_window_picked, self._on_cancelled, click_mode=True
-        )
-        QTimer.singleShot(400, self._ensure_selector_alive)
-
-    def _on_window_picked(self, point, retry: bool = True) -> None:
-        self._selector = None
-        x, y = to_physical(point.x(), point.y())
-        hwnd = window_under(x, y)
-
-        if retry and win32.process_id(hwnd) == os.getpid():
-            # 遮罩可能还没来得及从屏幕上消失，取到的会是自己，稍等再取一次
-            QTimer.singleShot(160, lambda: self._on_window_picked(point, retry=False))
+        dialog = WindowPickerDialog(self, exclude_pid=os.getpid())
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        self._start_lock(dialog.selected_hwnd())
 
-        self.show()
-        self._lock(hwnd)
-
-    def _lock(self, hwnd: int) -> bool:
+    def _start_lock(self, hwnd: int) -> bool:
         reason = check_target(hwnd)
         if reason:
-            self.show()
             QMessageBox.information(self, "无法锁定", reason)
             return False
 
@@ -347,7 +323,6 @@ class ReceiverWindow(QWidget):
         tracker.closed.connect(self._on_target_closed)
         if not tracker.attach(hwnd):
             QMessageBox.warning(self, "锁定失败", "这个窗口已经关闭，或者读不到它的位置。")
-            self.show()
             return False
 
         self._tracker = tracker
@@ -361,11 +336,46 @@ class ReceiverWindow(QWidget):
         self._set_topmost(True)
 
         rect = tracker.rect
-        if rect.isValid():
-            self._apply_region(rect, reset=True)
-        else:
+        if not rect.isValid():
             self._on_target_minimized(True)
+            return False
+
+        # 默认整窗口，紧接着让用户在里面框选具体区域
+        self._lock_offset = QRect(0, 0, rect.width(), rect.height())
+        self._apply_region(rect, reset=True)
+        self._pause_scan()
+        self.hide()
+        QTimer.singleShot(160, self._open_region_in_window)
         return True
+
+    def _open_region_in_window(self) -> None:
+        if self._tracker is None:
+            self.show()
+            return
+        rect = self._tracker.rect
+        if not rect.isValid():
+            self.show()
+            return
+        self._selector = show_region_in(rect, self._on_window_region, self._on_whole_window)
+        QTimer.singleShot(400, self._ensure_selector_alive)
+
+    def _on_window_region(self, rect: QRect) -> None:
+        self._selector = None
+        self.show()
+        if self._tracker is None:
+            return
+        client = self._tracker.rect
+        self._lock_offset = QRect(rect.topLeft() - client.topLeft(), rect.size())
+        self._apply_region(rect, reset=True)
+
+    def _on_whole_window(self) -> None:
+        self._selector = None
+        self.show()
+        if self._tracker is None:
+            return
+        client = self._tracker.rect
+        self._lock_offset = QRect(0, 0, client.width(), client.height())
+        self._apply_region(client, reset=True)
 
     def _unlock(self, silent: bool = False) -> None:
         if self._tracker is None:
@@ -375,6 +385,7 @@ class ReceiverWindow(QWidget):
         self._tracker = None
         self._locked_hwnd = 0
         self._lock_title = ""
+        self._lock_offset = QRect()
         self.btn_lock.setText("锁定窗口")
         self.lbl_lock.setVisible(False)
         self._set_topmost(False)
@@ -389,10 +400,19 @@ class ReceiverWindow(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.show()  # 改窗口标志会重建句柄，得重新显示
 
+    def _region_in_target(self, client: QRect) -> QRect:
+        """把"窗口内的相对区域"换算成当前屏幕上的绝对区域。"""
+        offset = self._lock_offset
+        if offset.isNull() or offset.width() <= 0:
+            return client
+        width = min(offset.width(), client.width())
+        height = min(offset.height(), client.height())
+        return QRect(client.topLeft() + offset.topLeft(), QSize(width, height))
+
     def _on_target_moved(self, rect: QRect) -> None:
         if self._tracker is None or not rect.isValid():
             return
-        self._apply_region(rect, reset=False, announce=False)
+        self._apply_region(self._region_in_target(rect), reset=False, announce=False)
 
     def _on_target_minimized(self, minimized: bool) -> None:
         if self._tracker is None:
@@ -408,14 +428,14 @@ class ReceiverWindow(QWidget):
         self.lbl_lock.setText(f"已锁定：{self._lock_title}")
         rect = self._tracker.rect
         if rect.isValid():
-            self._apply_region(rect, reset=False, announce=False)
+            self._apply_region(self._region_in_target(rect), reset=False, announce=False)
         if not self._user_stopped:
             self._start_scan()
 
     def _on_target_closed(self) -> None:
         name = self._lock_title or "目标窗口"
         self._unlock(silent=True)
-        self.lbl_warn.setText(f"「{name}」已关闭，锁定已解除。请重新框选或锁定窗口。")
+        self.lbl_warn.setText(f"「{name}」已关闭，锁定已解除。请重新锁定窗口或框选区域。")
         self.lbl_warn.setVisible(True)
 
     def _ask_coords(self) -> None:

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QWidget
 
 from .theme import ACCENT
 
-__all__ = ["RegionSelector", "SelectionSession", "show_selector"]
+__all__ = ["RegionSelector", "SelectionSession", "show_selector", "show_region_in"]
 
 
 class RegionSelector(QWidget):
@@ -23,9 +23,10 @@ class RegionSelector(QWidget):
 
     MIN_SIDE = 24
 
-    def __init__(self, screen=None, click_mode: bool = False) -> None:
+    def __init__(self, screen=None, click_mode: bool = False, bounds: QRect | None = None) -> None:
         super().__init__()
         self._click_mode = click_mode
+        self._bounds = QRect(bounds) if bounds is not None else None
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -45,12 +46,19 @@ class RegionSelector(QWidget):
         self._has_selection = False
 
     def start(self) -> None:
-        """铺满当前这块屏幕并抢焦点。"""
-        self.setGeometry(self._screen.geometry())
-        self.showFullScreen()
+        """铺满当前这块屏幕；给了 bounds 就只覆盖那一块。"""
+        if self._bounds is not None:
+            self.setGeometry(self._bounds)
+            self.show()
+        else:
+            self.setGeometry(self._screen.geometry())
+            self.showFullScreen()
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def is_visible(self) -> bool:
+        return self.isVisible()
 
     # ---------------- 绘制 ----------------
 
@@ -127,7 +135,9 @@ class RegionSelector(QWidget):
         painter.drawText(QRect(x, y, width, height), Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_hint(self, painter: QPainter) -> None:
-        if self._click_mode:
+        if self._bounds is not None:
+            text = "在这个窗口里拖选二维码区域    Esc 或右键：使用整个窗口"
+        elif self._click_mode:
             text = "点击要锁定的窗口（正在显示二维码的那个）    Esc 或右键取消"
         else:
             text = "拖动鼠标框选二维码所在区域    Esc 或右键取消"
@@ -274,6 +284,16 @@ class SelectionSession:
         self._done = True
         self._close_all()
         self._on_cancelled()
+
+
+def show_region_in(bounds: QRect, on_selected, on_whole) -> RegionSelector:
+    """只在指定窗口范围内框选；按 Esc 表示"就用整个窗口"。"""
+    screen = QGuiApplication.screenAt(bounds.center())
+    selector = RegionSelector(screen, bounds=bounds)
+    selector.selected.connect(on_selected)
+    selector.cancelled.connect(on_whole)
+    selector.start()
+    return selector
 
 
 def show_selector(

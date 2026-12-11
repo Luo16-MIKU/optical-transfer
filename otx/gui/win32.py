@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 IS_WINDOWS = sys.platform == "win32"
@@ -42,6 +43,27 @@ if IS_WINDOWS:
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetWindowTextW.restype = ctypes.c_int
 
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+
+    GA_ROOT = 2
+    GWL_EXSTYLE = -20
+    WS_EX_TOOLWINDOW = 0x00000080
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
     _user32.GetWindowThreadProcessId.argtypes = [
         wintypes.HWND,
         ctypes.POINTER(wintypes.DWORD),
@@ -66,6 +88,8 @@ if IS_WINDOWS:
 __all__ = [
     "IS_WINDOWS",
     "find_window",
+    "list_windows",
+    "process_name",
     "root_window",
     "window_at",
     "is_window",
@@ -130,6 +154,52 @@ def process_id(hwnd: int) -> int:
     pid = wintypes.DWORD()
     _user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
     return int(pid.value)
+
+
+def process_name(pid: int) -> str:
+    """进程对应的可执行文件名，取不到就返回空串。"""
+    if not IS_WINDOWS or not pid:
+        return ""
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        if not _kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return ""
+        return os.path.basename(buffer.value)
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def list_windows(exclude_pid: int = 0) -> list[tuple[int, str, int]]:
+    """当前可见、有标题的顶层窗口：(句柄, 标题, 进程号)。"""
+    if not IS_WINDOWS:
+        return []
+
+    found: list[tuple[int, str, int]] = []
+
+    def callback(hwnd, _param):
+        handle = int(hwnd)
+        if not _user32.IsWindowVisible(handle) or _user32.IsIconic(handle):
+            return True
+        if _user32.GetWindowLongW(handle, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+            return True
+        caption = title(handle)
+        if not caption:
+            return True
+        pid = process_id(handle)
+        if exclude_pid and pid == exclude_pid:
+            return True
+        rect = client_rect(handle)
+        if not rect or rect[2] < 80 or rect[3] < 80:
+            return True
+        found.append((handle, caption, pid))
+        return True
+
+    _user32.EnumWindows(_ENUM_PROC(callback), 0)
+    return found
 
 
 def find_window(text: str) -> int:
